@@ -1071,12 +1071,14 @@ struct SideBar: View {
         // Another profile's space has its profile's bookmarks (PeekBeyond).
         let marks = marks ?? browser.bookmarks
         let showsMarks = prefs.sideBookmarks && !marks.isEmpty
+        // None, as on screen, in a window that leaves them out (Pinless.swift).
+        let hidesPins = browser.hidesPins
         let pins = squares(row)
-        let listed = row.tabs.filter { tab in
+        let listed = hidesPins ? [] : row.tabs.filter { tab in
             Browser.pinnedAsRow(tab, rows: prefs.showsPinRows, sidebar: prefs.sidebar, splits: row.splits, in: row.tabs)
         }
         // In their folders, as on screen, with Folders in pinned rows on.
-        let folders = prefs.showsPinFolders ? PinFolders.folders(space) : []
+        let folders = prefs.showsPinFolders && !hidesPins ? PinFolders.folders(space) : []
         let pinLines = folders.isEmpty ? listed.map { PinRowLine.pin($0, depth: 0) }
             : Browser.pinRowLines(listed, folders: folders, showing: row.active)
         let (groups, rest) = row.drawn(groupsOn: prefs.usesTabGroups, splitView: prefs.splitView)
@@ -1437,7 +1439,8 @@ struct SideBar: View {
     /// cell allows, never taller than the classic square: past that a cell
     /// turns into a wide, short button rather than a bigger icon.
     private func squares(_ row: Parked) -> [Tab] {
-        row.tabs.filter { tab in
+        guard !browser.hidesPins else { return [] }
+        return row.tabs.filter { tab in
             tab.pin != nil && !Browser.pinnedAsRow(tab, rows: prefs.showsPinRows, sidebar: prefs.sidebar, splits: row.splits, in: row.tabs)
                 && (!prefs.splitView || row.splits.first { $0.contains(tab.id) }.map { $0.left == tab.id } ?? true)
         }

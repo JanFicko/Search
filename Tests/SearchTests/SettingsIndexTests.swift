@@ -464,7 +464,9 @@ final class SettingsIndexTests: XCTestCase {
         let drawn = SettingsIndex.drawn
         let shown = drawn.filter { !$0.advanced }
         XCTAssertLessThanOrEqual(shown.count, 163 / 2, "rows on the pages")
-        XCTAssertLessThanOrEqual(drawn.count, 112, "rows with Advanced open")
+        // One more for Tabs dragged out open in a window without pins
+        // (Pinless.swift), kept on this branch only: upstream, a row comes out.
+        XCTAssertLessThanOrEqual(drawn.count, 113, "rows with Advanced open")
         // Each page's Advanced holds what it says.
         for page in SettingsPanel.Page.allCases {
             XCTAssertTrue(SettingsIndex.advanced(of: page).allSatisfy { $0.advanced && $0.page == page && $0.within == nil })
