@@ -139,6 +139,12 @@ struct SideBar: View {
     /// The strip's buttons under the lights, before the pins, with Buttons
     /// at the top; otherwise at its foot, after the tabs.
     private var stripUp: Bool { strip && prefs.doorsUp }
+    /// A window that leaves its pins out leaves the rest of the column's
+    /// furniture out with them: no foot (spaces, extensions, bookmarks,
+    /// downloads), no doors up by the lights, no extensions by the address
+    /// and no bookmarks bar. Back, forward and reload, the address, the
+    /// space's name and the open tabs are what stay (see Pinless.swift).
+    private var bare: Bool { browser.hidesPins }
     /// The foot's doors one above the other, and the margin under them.
     private var stackedDoors: CGFloat {
         let counted = CGFloat(SideFoot.doors(prefs, browser.gauge, hanging: browser.downloadsHanging, spaces: SpaceButtons.count(for: browser), dot: browser.showsSpaces)) * 28 + 8
@@ -156,7 +162,7 @@ struct SideBar: View {
     private var top: CGFloat {
         !icons ? Metrics.strip + (helmBelow ? SideBar.helmRow : 0)
             : !strip ? lightsBand + (prefs.toolbar ? 0 : Metrics.helmDoors(prefs) + 8)
-            : lightsBand + (stripUp ? stackedDoors : 0)
+            : lightsBand + (stripUp && !bare ? stackedDoors : 0)
     }
     private var innerEdge: Alignment { onRight ? .leading : .trailing }
 
@@ -197,7 +203,7 @@ struct SideBar: View {
     /// it pushes them under the helm, and only go once they are under it
     /// all; let go, they stay only if they fit (settleDoors).
     @State private var drawnUp: Bool?
-    private var doorsTop: Bool { drawnUp ?? doorsUp }
+    private var doorsTop: Bool { !bare && (drawnUp ?? doorsUp) }
     private var doorsFoot: Bool { !doorsTop }
     /// Room past what the doors need before, with the edge held, they come
     /// back up: on the line itself, they went up and down with the pointer.
@@ -358,7 +364,7 @@ struct SideBar: View {
                     // the three doors one above the other under them.
                     Color.clear.frame(height: lightsBand)
                     if stripUp {
-                        foot
+                        if !bare { foot }
                     } else if !strip, !prefs.toolbar {
                         // Opened over the page from the icons, the doors keep
                         // their column: they move neither across nor down as
@@ -397,7 +403,7 @@ struct SideBar: View {
                     // let go at, not the one held: sized to the edge as it
                     // moved, they were laid out again at every frame of it.
                     .overlay(alignment: .trailing) {
-                        if prefs.doorsUp {
+                        if prefs.doorsUp, !bare {
                             SideFoot(browser: browser, prefs: prefs, gauge: browser.gauge, up: true, live: doorsTop, width: upRoom)
                                 .fixedSize()
                                 .opacity(doorsTop ? 1 : 0)
@@ -423,7 +429,7 @@ struct SideBar: View {
                     // The page's address, when it is to be in sight here and
                     // not above the page (Toolbar).
                     if prefs.addressLine && !prefs.toolbar {
-                        let atAddress = prefs.extensionsAtAddressShown
+                        let atAddress = prefs.extensionsAtAddressShown && !bare
                         AddressLine(browser: browser, height: prefs.sideRow, towardsWindow: false,
                                     trailing: atAddress ? AnyView(ExtensionsAtAddress(browser: browser, width: width - 20,
                                                                                      beside: true, shown: inColumn || onEdge || browser.folded)) : nil)
@@ -493,7 +499,7 @@ struct SideBar: View {
                 // every frame; by Rise, as a plain offset only jumped there.
                 // Going, its room shuts at once and it is gone with it.
                 // The strip's buttons are up under the lights instead.
-                if !stripUp {
+                if !stripUp, !bare {
                     HStack(spacing: 0) {
                         foot
                             // Opened from the icons, the foot keeps their
@@ -884,7 +890,7 @@ struct SideBar: View {
                     }
                     // The space's name over its rows, fixed like the pins
                     // while they scroll. Not in the column of icons.
-                    if prefs.showsSpaceHeading, !icons {
+                    if prefs.showsSpaceHeading || bare, !icons {
                         SpaceHeading(space: browser.spaces[index], size: prefs.sideTitle)
                     }
                     // The bookmarks bar, with it in the column: the same in
@@ -1070,7 +1076,7 @@ struct SideBar: View {
                          marks: Bookmarks? = nil) -> some View {
         // Another profile's space has its profile's bookmarks (PeekBeyond).
         let marks = marks ?? browser.bookmarks
-        let showsMarks = prefs.sideBookmarks && !marks.isEmpty
+        let showsMarks = prefs.sideBookmarks && !marks.isEmpty && !bare
         // None, as on screen, in a window that leaves them out (Pinless.swift).
         let hidesPins = browser.hidesPins
         let pins = squares(row)
@@ -1105,7 +1111,7 @@ struct SideBar: View {
                 }
                 .padding(.bottom, 10)
             }
-            if prefs.showsSpaceHeading, !icons, let named = browser.spaces.first(where: { $0.id == space }) {
+            if prefs.showsSpaceHeading || bare, !icons, let named = browser.spaces.first(where: { $0.id == space }) {
                 SpaceHeading(space: named, size: prefs.sideTitle)
             }
             if showsMarks {
@@ -1269,11 +1275,11 @@ struct SideBar: View {
     private var rowsEnd: CGFloat {
         let pins = browser.squarePins.count
         let pinBlock = pins == 0 ? 0 : (pinCells(pins).map(\.maxY).max() ?? 0) + 10
-        return top + (prefs.extensionsAtAddressShown ? extensionRows : 0) + pinBlock + marksHeight + rowsHeight
+        return top + (prefs.extensionsAtAddressShown && !bare ? extensionRows : 0) + pinBlock + marksHeight + rowsHeight
     }
 
     /// The bookmarks bar in the column (SideBookmarks), when it is there.
-    private var showsMarks: Bool { prefs.sideBookmarks && !browser.bookmarks.isEmpty }
+    private var showsMarks: Bool { prefs.sideBookmarks && !browser.bookmarks.isEmpty && !bare }
     private var marksHeight: CGFloat {
         guard showsMarks else { return 0 }
         let lines = SideBookmarks.lines(browser.bookmarks.roots, tiles: SideBookmarks.tiles(prefs, compact: icons),
@@ -2326,7 +2332,7 @@ struct SideBar: View {
     /// The foot's door and its margin beneath; with icons only, its doors
     /// one above the other.
     private var footHeight: CGFloat {
-        if !doorsFoot || stripUp { return 10 }
+        if !doorsFoot || stripUp || bare { return 10 }
         return icons ? stackedDoors : SideBar.footBox
     }
     /// Between what plays in another tab and the foot's doors.
