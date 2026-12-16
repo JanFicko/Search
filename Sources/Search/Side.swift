@@ -142,10 +142,16 @@ struct SideBar: View {
     /// A window that leaves its pins out leaves the rest of the column's
     /// furniture out with them: a foot of extensions alone (no spaces,
     /// bookmarks or downloads), always at the foot, never up by the lights,
-    /// none by the address, and no bookmarks bar. Back, forward and reload,
-    /// the address, the space's name, the open tabs and the extensions some
-    /// pages need are what stay (see Pinless.swift).
+    /// and no bookmarks bar. Back, forward and reload, the address, the
+    /// space's name, the open tabs and the extensions some pages need are
+    /// what stay (see Pinless.swift). The extensions go where Settings puts
+    /// them, as in any window: by the address, with the puzzle at the foot.
     private var bare: Bool { browser.hidesPins }
+    /// Whether that foot has anything to show: pinned extensions not up by
+    /// the address, or the puzzle.
+    private var bareFoot: Bool {
+        !prefs.toolbar && (prefs.footPuzzle || !prefs.extensionsAtAddressShown)
+    }
     /// The foot's doors one above the other, and the margin under them.
     private var stackedDoors: CGFloat {
         let counted = CGFloat(SideFoot.doors(prefs, browser.gauge, hanging: browser.downloadsHanging, spaces: SpaceButtons.count(for: browser), dot: browser.showsSpaces)) * 28 + 8
@@ -430,7 +436,7 @@ struct SideBar: View {
                     // The page's address, when it is to be in sight here and
                     // not above the page (Toolbar).
                     if prefs.addressLine && !prefs.toolbar {
-                        let atAddress = prefs.extensionsAtAddressShown && !bare
+                        let atAddress = prefs.extensionsAtAddressShown
                         AddressLine(browser: browser, height: prefs.sideRow, towardsWindow: false,
                                     trailing: atAddress ? AnyView(ExtensionsAtAddress(browser: browser, width: width - 20,
                                                                                      beside: true, shown: inColumn || onEdge || browser.folded)) : nil)
@@ -500,7 +506,7 @@ struct SideBar: View {
                 // every frame; by Rise, as a plain offset only jumped there.
                 // Going, its room shuts at once and it is gone with it.
                 // The strip's buttons are up under the lights instead.
-                if !stripUp || bare {
+                if bare ? bareFoot : !stripUp {
                     HStack(spacing: 0) {
                         foot
                             // Opened from the icons, the foot keeps their
@@ -1276,7 +1282,7 @@ struct SideBar: View {
     private var rowsEnd: CGFloat {
         let pins = browser.squarePins.count
         let pinBlock = pins == 0 ? 0 : (pinCells(pins).map(\.maxY).max() ?? 0) + 10
-        return top + (prefs.extensionsAtAddressShown && !bare ? extensionRows : 0) + pinBlock + marksHeight + rowsHeight
+        return top + (prefs.extensionsAtAddressShown ? extensionRows : 0) + pinBlock + marksHeight + rowsHeight
     }
 
     /// The bookmarks bar in the column (SideBookmarks), when it is there.
@@ -2333,7 +2339,7 @@ struct SideBar: View {
     /// The foot's door and its margin beneath; with icons only, its doors
     /// one above the other.
     private var footHeight: CGFloat {
-        if bare { return icons ? stackedFoot : SideBar.footBox }
+        if bare { return !bareFoot ? 10 : icons ? stackedFoot : SideBar.footBox }
         if !doorsFoot || stripUp { return 10 }
         return icons ? stackedDoors : SideBar.footBox
     }
@@ -2443,7 +2449,7 @@ private struct SideFoot: View {
         if bare {
             if !prefs.toolbar {
                 ExtensionSlot(browser: browser, edge: prefs.sidePosition == .right ? .leading : .trailing,
-                              room: vertical ? nil : extensionsAlone, puzzle: !prefs.hidesExtensionsDoor, live: live,
+                              room: vertical ? nil : prefs.extensionsAtAddressShown ? 0 : extensionsAlone, puzzle: !prefs.hidesExtensionsDoor, live: live,
                               vertical: vertical, rows: vertical ? 1 : 2)
                     .frame(maxWidth: .infinity, alignment: vertical ? .center : .leading)
                     .frame(width: vertical ? nil : max(0, width - 2 * 10))

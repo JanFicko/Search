@@ -629,7 +629,7 @@ enum SettingsIndex {
               keys: ["tabs.tidy"], words: ["apple intelligence", "ai", "title", "short", "clean", "tidy", "arc"], advanced: true, within: "tabs.marks"),
         .init(id: "tabs.outPinless", group: "tabwindows", icon: "pin.slash",
               title: "Tabs dragged out open in a window without pins", detail: "A clean window with only its own open tabs, as in Arc",
-              more: "A tab dragged to another screen, or Move to New Window, opens a window that leaves the pinned squares, rows and folders out, and the column's spaces, bookmarks and downloads with them: back, forward and reload, the address, the space's name, its open tabs, New tab and the extensions at the foot are what it shows. Pins stay as they are in your other windows. Window › Hide Pins in This Window or Show Pins in This Window changes any window, the first one too, and each window keeps its choice.",
+              more: "A tab dragged to another screen, or Move to New Window, opens a window that leaves the pinned squares, rows and folders out, and the column's spaces, bookmarks and downloads with them: back, forward and reload, the address, the space's name, its open tabs, New tab and the extensions are what it shows. Pins stay as they are in your other windows. Window › Hide Pins in This Window or Show Pins in This Window changes any window, the first one too, and each window keeps its choice.",
               keys: ["tabs.outPinless"],
               words: ["arc", "clean window", "no pins", "without pins", "hide pins", "drag out", "second screen", "new window", "move to new window", "windows"],
               advanced: true),
