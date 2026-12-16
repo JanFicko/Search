@@ -14,10 +14,11 @@ import AppKit
 // with ⇧⌘T.
 //
 // The rest of the column's furniture goes with them (SideBar.bare): the
-// foot's spaces, extensions, bookmarks and downloads, the doors that go up
-// by the lights instead, the extensions by the address and the bookmarks
-// bar. What stays is a window's worth: back, forward and reload, the
-// address, the space's name over its tabs, the open tabs and New tab.
+// foot's spaces, bookmarks and downloads, the doors that go up by the
+// lights instead, the extensions by the address and the bookmarks bar.
+// What stays is a window's worth: back, forward and reload, the address,
+// the space's name over its tabs, the open tabs, New tab, and at the foot
+// the extensions alone, which some pages can't do without.
 // Spaces still change with a swipe or ⌃1–⌃9, and the menus have the rest.
 //
 // The pins aren't gone from the window, only from sight: its row still holds

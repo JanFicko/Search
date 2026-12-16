@@ -140,10 +140,11 @@ struct SideBar: View {
     /// at the top; otherwise at its foot, after the tabs.
     private var stripUp: Bool { strip && prefs.doorsUp }
     /// A window that leaves its pins out leaves the rest of the column's
-    /// furniture out with them: no foot (spaces, extensions, bookmarks,
-    /// downloads), no doors up by the lights, no extensions by the address
-    /// and no bookmarks bar. Back, forward and reload, the address, the
-    /// space's name and the open tabs are what stay (see Pinless.swift).
+    /// furniture out with them: a foot of extensions alone (no spaces,
+    /// bookmarks or downloads), always at the foot, never up by the lights,
+    /// none by the address, and no bookmarks bar. Back, forward and reload,
+    /// the address, the space's name, the open tabs and the extensions some
+    /// pages need are what stay (see Pinless.swift).
     private var bare: Bool { browser.hidesPins }
     /// The foot's doors one above the other, and the margin under them.
     private var stackedDoors: CGFloat {
@@ -499,7 +500,7 @@ struct SideBar: View {
                 // every frame; by Rise, as a plain offset only jumped there.
                 // Going, its room shuts at once and it is gone with it.
                 // The strip's buttons are up under the lights instead.
-                if !stripUp, !bare {
+                if !stripUp || bare {
                     HStack(spacing: 0) {
                         foot
                             // Opened from the icons, the foot keeps their
@@ -2332,7 +2333,8 @@ struct SideBar: View {
     /// The foot's door and its margin beneath; with icons only, its doors
     /// one above the other.
     private var footHeight: CGFloat {
-        if !doorsFoot || stripUp || bare { return 10 }
+        if bare { return icons ? stackedFoot : SideBar.footBox }
+        if !doorsFoot || stripUp { return 10 }
         return icons ? stackedDoors : SideBar.footBox
     }
     /// Between what plays in another tab and the foot's doors.
@@ -2405,7 +2407,7 @@ struct SideBar: View {
 
     /// One small door at the bottom: the settings.
     private var foot: some View {
-        SideFoot(browser: browser, prefs: prefs, gauge: browser.gauge, vertical: icons, live: doorsFoot, width: width)
+        SideFoot(browser: browser, prefs: prefs, gauge: browser.gauge, vertical: icons, live: doorsFoot, width: width, bare: bare)
             // One above the other, as tall as it is drawn: the pinned
             // extensions among them aren't counted (stackedDoors).
             .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { if icons { stackedFoot = $0 } }
@@ -2433,9 +2435,22 @@ private struct SideFoot: View {
     var live = true
     /// The column's width, as it is drawn; up, the room right of the helm.
     let width: CGFloat
+    /// A window that leaves its pins out: the extensions alone, as many
+    /// as fit, the puzzle for the rest (SideBar.bare).
+    var bare = false
 
     var body: some View {
-        if vertical {
+        if bare {
+            if !prefs.toolbar {
+                ExtensionSlot(browser: browser, edge: prefs.sidePosition == .right ? .leading : .trailing,
+                              room: vertical ? nil : extensionsAlone, puzzle: !prefs.hidesExtensionsDoor, live: live,
+                              vertical: vertical, rows: vertical ? 1 : 2)
+                    .frame(maxWidth: .infinity, alignment: vertical ? .center : .leading)
+                    .frame(width: vertical ? nil : max(0, width - 2 * 10))
+                    .padding(.horizontal, vertical ? 0 : 10)
+                    .padding(.bottom, vertical ? 8 : 10)
+            }
+        } else if vertical {
             VStack(spacing: 2) {
                 // An agent connected in this window: a click on it is Stop.
                 AgentStatus(browser: browser, style: .icon)
@@ -2539,6 +2554,14 @@ private struct SideFoot: View {
         guard prefs.footPuzzle else { return false }
         if #available(macOS 15.4, *) { return !Extensions.shared.installed.isEmpty }
         return false
+    }
+
+    /// How many pinned extensions fit across the column with the puzzle
+    /// alone beside them (bare).
+    private var extensionsAlone: Int {
+        let door: CGFloat = 26 + 2
+        let free = width - 2 * 10 + 2 - (prefs.footPuzzle ? door : 0)
+        return max(0, Int((free / door).rounded(.down)))
     }
 
     /// How many pinned extensions fit beside the doors that stay. Every door
