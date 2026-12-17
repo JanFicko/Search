@@ -94,6 +94,13 @@ struct Greys {
     /// than `tile` on the white (0.035 against 0.035), so a pin under the
     /// pointer didn't change at all.
     var tileHover: Color { wash }
+    /// A line between things (a Split View tab's halves, its edge): black
+    /// or white thinly, as Palette.hairline lands on the plain ground, so on
+    /// Liquid Glass or a space's colour it stays a faint line rather than
+    /// the opaque near-white stroke it was there (#2463).
+    var hairline: Color { bold ? Self.boldHairline : Self.plainHairline }
+    private static let plainHairline = shade(0.09, 0.10)
+    private static let boldHairline = shade(0.14, 0.24)
 
     // Black in a light window, white in a dark one, at the strength that
     // lands on the same grey as Palette's over the ground they lie on (the
@@ -320,6 +327,9 @@ enum Metrics {
     /// 104: narrower than this a tab is its mark alone.
     static let tabTitled: CGFloat = tabFixed + tabTitleRoom
     static let tabMinWidth: CGFloat = 36
+    /// A tab down to its mark, this wide or wider, keeps its cross at its
+    /// right, apart from the mark in its middle (#2493).
+    static func tabCrossBeside(span: CGFloat) -> Bool { span >= 60 }
     static let tabGap: CGFloat = 2
     /// A pinned tab is a square the height of the row, holding one letter.
     static let pinWidth: CGFloat = 30
@@ -475,7 +485,24 @@ struct ResizeEdgeCursor: NSViewRepresentable {
         func resync(pointer: NSPoint? = nil) {
             guard let window else { return set(false) }
             let spot = convert(pointer ?? window.mouseLocationOutsideOfEventStream, from: nil)
-            set(bounds.contains(spot))
+            let on = bounds.contains(spot)
+            set(on)
+            if !on { letCursorGo() }
+        }
+
+        /// Whether a mouse button is down (a hook for tests).
+        static var buttonsDown: () -> Bool = { NSEvent.pressedMouseButtons != 0 }
+
+        /// Off the edge, the left-right cursor goes back to the arrow. AppKit
+        /// sends the exit, but the column under the pointer is SwiftUI with
+        /// no cursor of its own, so nothing set another: the left-right
+        /// cursor stayed over the tabs until the pointer reached the page.
+        /// The same after a pull let go away from the edge. Not while a
+        /// button is down, as the pull holds the cursor itself; and only
+        /// over our own cursor, so a page's cursor is left alone.
+        func letCursorGo() {
+            guard !Self.buttonsDown(), NSCursor.current == NSCursor.resizeLeftRight else { return }
+            NSCursor.arrow.set()
         }
 
         override func hitTest(_ point: NSPoint) -> NSView? { nil }
@@ -502,7 +529,10 @@ struct ResizeEdgeCursor: NSViewRepresentable {
             set(true)
         }
 
-        override func mouseExited(with event: NSEvent) { set(false) }
+        override func mouseExited(with event: NSEvent) {
+            set(false)
+            letCursorGo()
+        }
 
         /// AppKit sends no exit when the edge moves away from a pointer that
         /// stays still: the folded column sliding back out of the way took
@@ -520,6 +550,7 @@ struct ResizeEdgeCursor: NSViewRepresentable {
         override func viewDidHide() {
             super.viewDidHide()
             set(false)
+            letCursorGo()
         }
 
         private func set(_ on: Bool) {

@@ -39,6 +39,25 @@ final class FormFieldCorpusTests: XCTestCase {
         try await super.tearDown()
     }
 
+    func testUsernameFocusScansForPasswordsOnce() async throws {
+        let web = try await load("urssaf-login")
+        let scans = try await call(web, """
+            const user = document.querySelector('[data-probe]');
+            user.value = 'sample';
+            const query = Document.prototype.querySelectorAll;
+            let count = 0;
+            Document.prototype.querySelectorAll = function(selector) {
+                if (selector.includes('input[type="password"]')) count++;
+                return query.call(this, selector);
+            };
+            try { user.focus(); } finally { Document.prototype.querySelectorAll = query; }
+            return count;
+            """)
+        XCTAssertEqual(scans as? Int, 1)
+        let focus = listening?.heard.last { $0["kind"] as? String == "focus" }
+        XCTAssertEqual(focus?["typed"] as? String, "sample")
+    }
+
     func testEveryFixtureIsOfferedWhatItShouldBe() async throws {
         let all = try Self.corpus()
         XCTAssertGreaterThanOrEqual(all.count, 13, "the corpus is there")
@@ -162,6 +181,42 @@ final class FormFieldCorpusTests: XCTestCase {
         XCTAssertEqual(answer?["heard"] as? Int, 1)
     }
 
+    func testRemovingAFocusedFormDismissesItsSuggestions() async throws {
+        let web = try await load("urssaf-login-password")
+        _ = try await call(web, "document.querySelector('[data-probe]').focus(); return true;")
+        func offering() -> Bool? {
+            listening?.heard.last { $0["kind"] as? String == "focus" }?["passwords"] as? Bool
+        }
+        XCTAssertEqual(offering(), true)
+        _ = try await call(web, "document.querySelector('main').remove(); return true;")
+        let deadline = Date().addingTimeInterval(2)
+        while offering() == true && Date() < deadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertEqual(offering(), false)
+    }
+
+    func testCodePickAfterBlurNeedsTheOriginalBoxOnThePage() async throws {
+        let web = try await load("code-github")
+        _ = try await call(web, """
+            const box = document.querySelector('[data-probe]');
+            box.focus();
+            box.blur();
+            return true;
+            """)
+        let filled = try await call(web, """
+            const box = document.querySelector('[data-probe]');
+            return window.__officeForms.code('135790') && box.value === '135790';
+            """)
+        XCTAssertEqual(filled as? Bool, true)
+        let refused = try await call(web, """
+            const box = document.querySelector('[data-probe]');
+            box.replaceWith(box.cloneNode());
+            return !window.__officeForms.code('246801') && box.value === '135790';
+            """)
+        XCTAssertEqual(refused as? Bool, true)
+    }
+
     func testACodeGoesDigitByDigitAcrossARowOfBoxes() async throws {
         let web = try await load("code-cells")
         let answer = try await call(web, """
@@ -258,6 +313,37 @@ final class FormFieldCorpusTests: XCTestCase {
         XCTAssertEqual(result as? Bool, true)
         let submitted = listening?.heard.filter { $0["kind"] as? String == "submit" }
         XCTAssertEqual(submitted?.compactMap { $0["password"] as? String }, ["fixture-password"])
+    }
+
+    func testRevealingAPasswordKeepsOnlyItsSuggestionsUntilBlur() async throws {
+        let web = try await load("notcode-numeric-password")
+        _ = try await call(web, """
+            const box = document.querySelector('[data-probe]');
+            box.focus();
+            box.value = '1234';
+            box.type = 'text';
+            return true;
+            """)
+        let refused = try await call(web, """
+            const box = document.querySelector('[data-probe]');
+            return !window.__officeForms.fill('tester', 'wrong-target') && box.value === '1234';
+            """)
+        XCTAssertEqual(refused as? Bool, true)
+        let focus = listening?.heard.last { $0["kind"] as? String == "focus" }
+        XCTAssertEqual(focus?["passwords"] as? Bool, true)
+        XCTAssertEqual(focus?["typed"] as? String, "")
+        XCTAssertEqual(focus?["code"] as? Bool, false)
+        XCTAssertNil(focus?["codeFieldID"] as? String)
+
+        _ = try await call(web, """
+            const box = document.querySelector('[data-probe]');
+            box.blur();
+            box.focus();
+            return true;
+            """)
+        _ = try await call(web, "return true")
+        let refocused = listening?.heard.last { $0["kind"] as? String == "focus" }
+        XCTAssertEqual(refocused?["passwords"] as? Bool, false)
     }
 
     func testReusedPasswordFieldChangesSuggestionsWithoutLosingFocus() async throws {

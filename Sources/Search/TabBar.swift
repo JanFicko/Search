@@ -28,8 +28,12 @@ struct TabBar: View {
     @State private var landing = false
     @State private var groupFrames: [UUID: GroupDropFrame] = [:]
     @State private var looseFrames = LooseFrames()
+    @State private var insertion: RowPlacement?
     /// A tab of the run is being carried along it (see Carried).
     @State private var carrying = false
+    private var runGap: CGFloat {
+        carrying ? Metrics.tabGap + min(4, 24 / CGFloat(max(1, browser.tabs.count + browser.tabGroups.count))) : Metrics.tabGap
+    }
     /// The plus only comes out when the pointer is in the row.
     @State private var nearby = false
     @State private var plussed = false
@@ -84,7 +88,7 @@ struct TabBar: View {
                     .frame(width: lights)
                     // Search's own buttons there in full screen, when
                     // Settings asks (FullScreenLights, idea 1679).
-                    .overlay { if browser.ownLightsShown { FullScreenLights(vertical: false) } }
+                    .overlay { if browser.ownLights { FullScreenLights(vertical: false) } }
 
                 HStack(spacing: Metrics.tabGap) {
                     // Back, forward and reload by the lights, when asked.
@@ -126,7 +130,7 @@ struct TabBar: View {
                                     // asking one after another a redraw of the strip
                                     // took over a second.
                                     let each = row.each
-                                    HStack(spacing: Metrics.tabGap) {
+                                    HStack(spacing: runGap) {
                                         if browser.prefs.usesTabGroups {
                                             let pins = browser.displayedTabs.filter { $0.pin != nil }
                                             let pinSteps = steps(pins, each: each)
@@ -179,6 +183,27 @@ struct TabBar: View {
                                         }
                                     }
                                     .frame(height: TabBar.band)
+                                    .animation(Motion.quick, value: runGap)
+                                    .overlay(alignment: .leading) {
+                                        if let line = insertion?.line,
+                                           let frame = groupFrames[line.id]?.rect ?? looseFrames.rects[line.id] {
+                                            GeometryReader { proxy in
+                                                let edge = line.after ? frame.maxX : frame.minX
+                                                // Bracket the edge above and below the moving label
+                                                // so the guide never crosses its title.
+                                                VStack(spacing: 0) {
+                                                    Capsule().frame(width: 3, height: 5)
+                                                    Spacer(minLength: 0)
+                                                    Capsule().frame(width: 3, height: 5)
+                                                }
+                                                    .foregroundStyle(Color.accentColor)
+                                                    .frame(height: proxy.size.height)
+                                                    .position(x: edge - proxy.frame(in: .named("strip")).minX, y: proxy.size.height / 2)
+                                            }
+                                            .allowsHitTesting(false)
+                                            .accessibilityHidden(true)
+                                        }
+                                    }
                                     // What the run's tabs really take, against
                                     // what they were worked out to (see measures).
                                     .onGeometryChange(for: CGFloat.self, of: { $0.size.width }) { laid in
@@ -506,10 +531,11 @@ struct TabBar: View {
             .modifier(Carried(index: index, steps: steps, vertical: false,
                               space: "strip", onDropTab: { source, point in drop(source, at: point) },
                               groupDestination: { source, point in destination(source, at: point) },
-                              loose: group == nil && browser.prefs.usesTabGroups && tab.pin == nil ? looseFrames : nil,
+                              loose: group == nil && tab.pin == nil ? looseFrames : nil,
                               outside: { lifted in browser.dragOut(tab, at: TabDrag.shared.pointer(in: browser), tearing: lifted) },
                               browser: browser, tab: tab,
-                              holding: { carrying = $0 }) {
+                              holding: { carrying = $0 },
+                              placement: tab.pin == nil ? rowPlacement(tab: tab) : nil) {
                 if browser.prefs.usesTabGroups && tab.pin == nil {
                     browser.move(tab, within: group, to: $0)
                 } else {
@@ -574,6 +600,16 @@ struct TabBar: View {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
             guard ticket == holding else { return }
             withAnimation(Motion.settle) { held = nil }
+        }
+    }
+
+    private func rowPlacement(tab: Tab) -> RowPlacementGesture {
+        RowPlacementGesture(browser: browser, tab: tab, shown: $insertion) { point in
+            let shown = Set(browser.displayedTabs.filter {
+                $0.pin == nil && (!browser.prefs.usesTabGroups || browser.group(of: $0) == nil)
+            }.map(\.id))
+            return RowDropLayout(vertical: false, groups: browser.prefs.usesTabGroups ? browser.tabGroups : [], frames: groupFrames,
+                                 loose: looseFrames.rects.filter { shown.contains($0.key) }).resolve(at: point)
         }
     }
 
@@ -655,7 +691,7 @@ struct TabBar: View {
     private var bandAir: CGFloat {
         guard browser.prefs.usesTabGroups else { return 0 }
         let loose = browser.displayedTabs.contains { $0.pin == nil && browser.group(of: $0) == nil }
-        return CGFloat(GroupBand.spaced(browser.tabGroups, looseAfter: loose).count) * GroupBand.Air.space
+        return CGFloat(GroupBand.spaced(browser.tabGroups, looseAfter: loose).count) * (GroupBand.Air.space + runGap - Metrics.tabGap)
     }
 
     /// Whether this window's own run carries the line.
@@ -683,8 +719,8 @@ struct TabBar: View {
             ? browser.tabGroups.reduce(CGFloat.zero) { $0 + GroupHeading.width(for: $1.name, numbered: browser.prefs.showsTabShortcuts && $1.collapsed) } : 0
         let shown = Int(pinned + loose + headers)
         var total = pinned * Metrics.pinWidth + loose * each + extra
-            + headingWidth + CGFloat(max(0, shown - 1)) * Metrics.tabGap
-            + (pinLine ? PinLine.space : 0) + bandAir
+            + headingWidth + CGFloat(max(0, shown - 1)) * runGap
+            + (pinLine ? PinLine.width + runGap : 0) + bandAir
         if let id = browser.editingTab, let tab = browser.tabs.first(where: { $0.id == id }) {
             let splitWidth = browser.prefs.splitView ? browser.split(for: tab).map { splitItemWidth(base: each, pages: $0.tabs.count) } : nil
             let oldWidth = splitWidth ?? (tab.pin != nil ? Metrics.pinWidth : each)
@@ -727,22 +763,22 @@ struct TabBar: View {
             let extra = pairWidthExtra(in: items, base: Metrics.tabMinWidth, splits: browser.splits)
             let spent = CGFloat(pins) * Metrics.pinWidth + extra
                 + browser.tabGroups.reduce(CGFloat.zero) { $0 + GroupHeading.width(for: $1.name, numbered: browser.prefs.showsTabShortcuts && $1.collapsed) }
-                + CGFloat(max(0, pins + count + browser.tabGroups.count - 1)) * Metrics.tabGap
-                + (pinLine ? PinLine.space : 0) + bandAir
+                + CGFloat(max(0, pins + count + browser.tabGroups.count - 1)) * runGap
+                + (pinLine ? PinLine.width + runGap : 0) + bandAir
             return max(Metrics.tabMinWidth, min(Metrics.tabWidth, (room(in: strip) - spent) / CGFloat(count)))
         }
-        return width(in: strip, tabs: displayed, splits: browser.splits)
+        return width(in: strip, tabs: displayed, splits: browser.splits, gap: runGap)
     }
 
-    private func width(in strip: CGFloat, tabs: [Tab], splits: [TabSplit]) -> CGFloat {
+    private func width(in strip: CGFloat, tabs: [Tab], splits: [TabSplit], gap: CGFloat = Metrics.tabGap) -> CGFloat {
         let pinned = CGFloat(tabs.filter { $0.pin != nil }.count)
         let looseTabs = tabs.filter { $0.pin == nil }
         let loose = CGFloat(looseTabs.count)
         guard loose > 0 else { return Metrics.tabWidth }
         let extra = pairWidthExtra(in: looseTabs, base: Metrics.tabMinWidth, splits: splits)
         let spent = pinned * Metrics.pinWidth
-            + extra + CGFloat(max(0, tabs.count - 1)) * Metrics.tabGap
-            + (TabBar.showsPinLine(tabs) ? PinLine.space : 0)
+            + extra + CGFloat(max(0, tabs.count - 1)) * gap
+            + (TabBar.showsPinLine(tabs) ? PinLine.width + gap : 0)
         return max(Metrics.tabMinWidth, min(Metrics.tabWidth, (room(in: strip) - spent) / loose))
     }
 
@@ -1135,6 +1171,10 @@ private struct TabPill: View, Equatable {
     /// been: the second click of a double-click closed the tab just picked
     /// (idea 1584).
     private var compactCross: Bool { live && hovering && dwelled }
+    /// A narrow tab wide enough for its mark in the middle and the cross at
+    /// its right, apart: the cross goes there, as on a titled tab, rather
+    /// than over the mark (#2493). Narrower, it takes the mark's place.
+    private var crossBeside: Bool { Metrics.tabCrossBeside(span: span) }
     /// What the title gets: the tab, less its own parts (Metrics.tabFixed),
     /// less the signs before the title that stay while the page does. The
     /// shortcut numbers and the cross under the pointer come and go, and
@@ -1254,7 +1294,7 @@ private struct TabPill: View, Equatable {
             // A pinned square is already its page: a click on it does no more.
             guard !(live && pinned) else { return }
             browser.clearTabSelection()
-            if live { browser.beginTabEdit(tab) } else { browser.select(tab, taking: true) }
+            if live { browser.clickedTabOnScreen(tab, clicks: TabClick.clicks) } else { browser.select(tab, taking: true) }
         })
         .modifier(ModifiedTabClick(browser: browser, tab: tab, enabled: !editing))
         // Its page plays sound, or was muted: the icons-only tile's speaker,
@@ -1300,7 +1340,7 @@ private struct TabPill: View, Equatable {
     private var loose: some View {
         if compact {
             ZStack {
-                if compactCross {
+                if compactCross && !crossBeside {
                     Image(systemName: crossSymbol)
                         .font(.system(size: 8, weight: .semibold))
                         .foregroundStyle(Palette.muted)
@@ -1328,13 +1368,34 @@ private struct TabPill: View, Equatable {
             .frame(width: 16, height: 16)
             // The cross alone; the rest of the tab still edits its address.
             .overlay {
-                if live {
+                if live && !crossBeside {
                     CloseClick(armed: compactCross, tab: tab.id, act: close)
                         .frame(width: 22, height: 22)
                 }
             }
             .padding(.vertical, 6)
             .frame(width: span)
+            // Room for both: the mark stays in the middle and the cross is
+            // at the right, where a titled tab's is, so a click in the
+            // middle of the tab you're on never closes it (#2493).
+            .overlay(alignment: .trailing) {
+                if live && crossBeside {
+                    ZStack {
+                        if compactCross {
+                            Image(systemName: crossSymbol)
+                                .font(.system(size: 8, weight: .semibold))
+                                .foregroundStyle(Palette.muted)
+                                .frame(width: 15, height: 15)
+                                .background(Palette.ink.opacity(0.07), in: Circle())
+                                .help(crossHelp)
+                                .transition(.opacity)
+                        }
+                        CloseClick(armed: compactCross, tab: tab.id, act: close)
+                            .frame(width: 20, height: 22)
+                    }
+                    .padding(.trailing, Metrics.tabTrail - 2)
+                }
+            }
         } else {
             titled
         }
@@ -1463,7 +1524,7 @@ private struct TabPill: View, Equatable {
                 if pinned || !liquid { LiveContrastEdge(radius: 9) }
             }
             .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
-            .modifier(LiveMatch(id: "live", in: pill, tab: pinned ? nil : tab.id))
+            .modifier(LiveMatch(id: "live", in: pill, tab: pinned ? nil : tab.id, reading: !compact && prefs.showsReading))
         } else if selected {
             RoundedRectangle(cornerRadius: 9, style: .continuous)
                 .fill(greys.wash)
@@ -1563,6 +1624,10 @@ struct Carried: ViewModifier {
     /// Tells where it is drawn for a tab let go over its group
     /// (GroupDropFrames). Not in the column, which works that out.
     var reportsGroup = true
+    var placement: RowPlacementGesture?
+    var cancelsOnEscape = false
+    var heading: String?
+    var editingHeading = false
     let move: (Int) -> Void
 
     @State private var held = false
@@ -1587,6 +1652,9 @@ struct Carried: ViewModifier {
     /// Over another tab, to be put beside it (TabMerge).
     @State private var merging = false
 
+    private var guided: Bool { placement != nil }
+    private var drawsPreview: Bool { guided || heading != nil }
+
     func body(content: Content) -> some View {
         placed(content)
             // Under the hand exactly. Its place in the row springs when it
@@ -1596,7 +1664,7 @@ struct Carried: ViewModifier {
             // drifted back each time it passed one. Only the others glide.
             .transaction { if held { $0.animation = nil } }
             .zIndex(held ? 1 : 0)
-            .shadow(color: .black.opacity(held ? 0.14 : 0), radius: 12, y: 4)
+            .shadow(color: .black.opacity(held && !drawsPreview ? 0.14 : 0), radius: 12, y: 4)
             // Over another tab's middle the row there shows it, in the
             // half it would take (MergeHint): not twice.
             .opacity(held && merging ? 0 : held && (faded || lifted) ? 0.4 : 1)
@@ -1611,13 +1679,16 @@ struct Carried: ViewModifier {
                             start = Carried.leading(of: index, in: steps)
                             origin = place
                             overPage = false
-                            CarryGuard.open(ticket, end: callOff)
+                            CarryGuard.open(ticket, escape: guided || cancelsOnEscape ? {
+                                callOff()
+                                escaped = true
+                            } : nil, end: callOff)
                         }
-                        if !overPage { travel = vertical ? value.translation.height : value.translation.width }
+                        if !overPage || guided { travel = vertical ? value.translation.height : value.translation.width }
                         // Asked every move, so the block it left lets go
                         // of it as soon as it is elsewhere.
-                        let crossed = !overPage && cross?(value.location) == true
-                        if !overPage, vertical, let browser, value.location.x < -10 || value.location.x > browser.prefs.columnWidth - 10 {
+                        let crossed = (!overPage || guided) && cross?(value.location) == true
+                        if !guided, !overPage, vertical, let browser, value.location.x < -10 || value.location.x > browser.prefs.columnWidth - 10 {
                             overPage = true
                             travel = Carried.leading(of: index, in: steps) - start
                         }
@@ -1630,11 +1701,26 @@ struct Carried: ViewModifier {
                         // After the update, which works out the half of a
                         // pair that was picked up.
                         lift(at: value.location)
+                        if guided {
+                            placement?.preview(crossed || lifted || (splitting && TabMerge.shared.shown != nil) ? nil : value.location)
+                            return
+                        }
                         // Over another tab's middle, the split it would make
                         // is shown on that row (TabMerge): not also a place
                         // among the rows to move to (showPlace).
-                        if splitting, let showPlace, TabMerge.shared.shown != nil { showPlace(index) }
-                        if splitting || crossed || overPage { return }
+                        // Over a tab's middle nothing is shown until the
+                        // hand settles there (TabMerge): while it is still
+                        // moving through, the place among the rows is shown
+                        // as usual — holding the ghost back for the whole
+                        // middle left most of a drag with no preview at all.
+                        // A split actually shown (over a tab, or over the
+                        // page from the top row) still takes the drag.
+                        if splitting, TabMerge.shared.shown != nil || TabDrag.shared.preview != nil {
+                            if let showPlace { showPlace(index) }
+                            return
+                        }
+                        if splitting, !vertical { return }
+                        if crossed || overPage { return }
                         // A tab of a group, or one over a group, lands where
                         // it is let go (see GroupDropFrames.resolve) rather
                         // than moving along the row as it goes.
@@ -1664,6 +1750,7 @@ struct Carried: ViewModifier {
                         // Already put down (see callOff): a press that
                         // came after can't be where it was let go.
                         guard CarryGuard.close(ticket) else { return }
+                        defer { placement?.preview(nil) }
                         if let browser, let tab, browser.prefs.splitView {
                             let finished = TabDrag.shared.finish(browser: browser, tab: tab)
                             let source = finished.source
@@ -1702,9 +1789,10 @@ struct Carried: ViewModifier {
                                         browser.dropTabIntoStrip(source, before: target)
                                     }
                                 case .outside:
-                                    catchUp(browser: browser, at: value.location)
+                                    if !guided { catchUp(browser: browser, at: value.location) }
                                     if !browser.dragOut(source, at: finished.point, tearing: lifted) {
-                                        if let onDropTab { onDropTab(source, value.location) }
+                                        if guided { placement?.commit() }
+                                        else if let onDropTab { onDropTab(source, value.location) }
                                         else if source.id == tab.id { onDrop?(value.location) }
                                     }
                                 case .cancelled:
@@ -1712,39 +1800,49 @@ struct Carried: ViewModifier {
                                 }
                             }
                         } else if land?(value.location) != true, outside?(lifted) != true {
-                            if let onDropTab, let tab { onDropTab(tab, value.location) }
+                            if guided { placement?.commit() }
+                            else if let onDropTab, let tab { onDropTab(tab, value.location) }
                             else { onDrop?(value.location) }
                         }
                         withAnimation(Motion.settle) {
+                            holding?(false)
                             held = false
                             travel = 0
                             reordered = false
                         }
-                    }
+                    },
+                including: editingHeading ? .subviews : .all
             )
             .onChange(of: carrying) { _, now in if !now { callOff() } }
             .onChange(of: held) { _, now in
-                holding?(now)
+                if now { holding?(true) }
                 if !now { lifted = false }
             }
             // Its row gone with the button still down, by closing it or by
             // the drop itself: nothing here will hear the rest of the drag.
-            .onDisappear { if lifted { TabLift.shared.put() } }
+            .onDisappear {
+                if held { callOff() }
+            }
             // Held over another tab's middle: the split it would make is
             // drawn on that row (see MergeHint).
             .onReceive(TabMerge.shared.$shown) { shown in
                 guard held || merging else { return }
                 let now = held && shown != nil && shown?.sourceID == (tab.flatMap { TabDrag.shared.source(of: $0)?.id } ?? tab?.id)
-                if now != merging { merging = now }
+                if now != merging {
+                    merging = now
+                    if now { placement?.preview(nil) }
+                }
             }
             .onReceive(TabDrag.shared.$cancelledID) { id in
-                guard id == tab?.id, held else { return }
+                guard let id, id == tab?.id, held else { return }
                 CarryGuard.close(ticket)
                 escaped = true
                 TabLift.shared.put()
                 if let tab { TabDrag.shared.callOff(tab) }
                 _ = land?(nil)
+                placement?.preview(nil)
                 if reordered { move(from) }
+                holding?(false)
                 held = false
                 travel = 0
                 reordered = false
@@ -1758,8 +1856,8 @@ struct Carried: ViewModifier {
     @ViewBuilder
     private func placed(_ content: Content) -> some View {
         if let place {
-            content.alignmentGuide(.top) { [held, origin, travel] _ in
-                -(held ? (origin ?? place) + travel : place)
+            labeled(content).alignmentGuide(.top) { [held, origin, travel, drawsPreview] _ in
+                -(held && !drawsPreview ? (origin ?? place) + travel : place)
             }
         } else {
             tracked(content)
@@ -1771,7 +1869,7 @@ struct Carried: ViewModifier {
         // given it: until its origin is read, the frame after pick-up, before
         // it has gone anywhere.
         let shift = held ? travel - (Carried.leading(of: index, in: steps) - start) : 0
-        return content
+        return labeled(content)
             // Always attached and asked only while held. A reader added under
             // the hand at pick-up changed the view and called the drag off
             // (RowCarryTests' pair carry failed 8 of 8, 2026-11-07).
@@ -1786,9 +1884,9 @@ struct Carried: ViewModifier {
             // place has given it is where the place is drawn this frame, not
             // where the spring will end. Taken from the end, the tab fell a
             // place behind the hand at every tab it passed and drifted back.
-            .visualEffect { [held, origin, travel, shift, vertical, space] content, proxy in
-                var moved = shift
-                if held, let origin {
+            .visualEffect { [held, origin, travel, shift, vertical, space, drawsPreview] content, proxy in
+                var moved = drawsPreview ? 0 : shift
+                if held, !drawsPreview, let origin {
                     let frame = proxy.frame(in: .named(space))
                     moved = origin + travel - (vertical ? frame.minY : frame.minX)
                 }
@@ -1806,6 +1904,40 @@ struct Carried: ViewModifier {
                             value: [tab.id: GroupDropFrame(group: group, tab: tab.id,
                                                          rect: geometry.frame(in: .named(space)))])
                     }
+                }
+            }
+    }
+
+    /// Keep the actual row (and its hit frame) in place. Only a lightweight
+    /// label follows the hand.
+    private func labeled(_ content: Content) -> some View {
+        content.opacity(held && drawsPreview ? 0.45 : 1)
+            .overlay {
+                if held, drawsPreview, !lifted, !merging {
+                    HStack(spacing: 5) {
+                        if let tab {
+                            Mark(icon: tab.icon, letter: tab.monogram, size: 14)
+                        } else {
+                            Image(systemName: "folder")
+                        }
+                        Text(heading ?? tab?.label ?? "").lineLimit(1)
+                    }
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(Palette.ink)
+                    .padding(.horizontal, 8)
+                    .fixedSize(horizontal: !vertical, vertical: false)
+                    .frame(maxHeight: .infinity)
+                    .background(Palette.ground, in: RoundedRectangle(cornerRadius: 7))
+                    .overlay { RoundedRectangle(cornerRadius: 7).strokeBorder(Palette.hairline) }
+                    .shadow(color: .black.opacity(0.14), radius: 5, y: 2)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .visualEffect { [origin, travel, vertical, space] content, proxy in
+                        let frame = proxy.frame(in: .named(space))
+                        let shift = travel + (origin.map { $0 - (vertical ? frame.minY : frame.minX) } ?? 0)
+                        return content.offset(x: vertical ? 0 : shift, y: vertical ? shift : 0)
+                    }
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
                 }
             }
     }
@@ -1902,9 +2034,11 @@ struct Carried: ViewModifier {
         CarryGuard.close(ticket)
         escaped = false
         guard held else { return }
+        holding?(false)
         TabLift.shared.put()
         if let browser, let tab, browser.prefs.splitView { TabDrag.shared.callOff(tab) }
         _ = land?(nil)
+        placement?.preview(nil)
         withAnimation(Motion.settle) {
             held = false
             travel = 0
@@ -1942,17 +2076,24 @@ extension EnvironmentValues {
 @MainActor
 enum CarryGuard {
     private static var carries: [UUID: () -> Void] = [:]
+    private static var escapes: [UUID: () -> Void] = [:]
     private static var monitor: Any?
 
     /// Carries under way, for the tests.
     static var count: Int { carries.count }
 
-    static func open(_ id: UUID, end: @escaping () -> Void) {
+    static func open(_ id: UUID, escape: (() -> Void)? = nil, end: @escaping () -> Void) {
         carries[id] = end
+        escapes[id] = escape
         guard monitor == nil else { return }
-        monitor = NSEvent.addLocalMonitorForEvents(matching: .leftMouseDown) { event in
-            MainActor.assumeIsolated { CarryGuard.endAll() }
-            return event
+        monitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .keyDown]) { event in
+            let consumed = MainActor.assumeIsolated {
+                if event.type == .leftMouseDown { CarryGuard.endAll() }
+                else if event.keyCode == 53, NSEvent.pressedMouseButtons & 1 != 0 || Store.testing,
+                        let escape = escapes.values.first { escape(); return true }
+                return false
+            }
+            return consumed ? nil : event
         }
     }
 
@@ -1960,6 +2101,7 @@ enum CarryGuard {
     @discardableResult
     static func close(_ id: UUID) -> Bool {
         guard carries.removeValue(forKey: id) != nil else { return false }
+        escapes[id] = nil
         if carries.isEmpty { stop() }
         return true
     }
@@ -1968,6 +2110,7 @@ enum CarryGuard {
     static func endAll() {
         let stale = carries.values
         carries = [:]
+        escapes = [:]
         stop()
         for end in stale { end() }
     }
@@ -1988,6 +2131,7 @@ struct TabAddressField: NSViewRepresentable {
         let field = browser.renamingTab ? RoomyField() : WebsiteAddressField()
         field.delegate = context.coordinator
         if let addressField = field as? WebsiteAddressField {
+            addressField.cell?.baseWritingDirection = .leftToRight
             addressField.canPasteAndGo = { [weak coordinator = context.coordinator] in
                 guard let coordinator, let tab = coordinator.tab else { return false }
                 return coordinator.browser.editingTab == tab && !coordinator.browser.renamingTab
@@ -2235,7 +2379,7 @@ struct TabMenu: View {
         if !others.isEmpty, picked.allSatisfy({ $0.pin == nil && !$0.bench }) {
             Menu("Move to Window") {
                 ForEach(Array(others.enumerated()), id: \.offset) { _, other in
-                    Button(other.windowName) { for each in picked { browser.moveToWindow(each, other) } }
+                    Button(other.windowName) { browser.moveToWindow(picked, other) }
                 }
             }
         }
@@ -2439,6 +2583,9 @@ struct TabMenu: View {
                     .disabled(!browser.liftable(tab))
             }
         }
+        if let browsers = OtherBrowsers(tab.address, from: tab, enabled: browser.prefs.offersOtherBrowsers) {
+            browsers.menu
+        }
         Divider()
         Button("Rename") { browser.beginTabRename(tab) }
         Button("Duplicate") { browser.duplicate(tab) }
@@ -2477,6 +2624,9 @@ struct TabMenu: View {
                 .disabled(!tab.isWeb || tab.shy)
         }
         Button(tab.muted ? "Unmute Tab" : "Mute Tab") { tab.toggleMute() }
+        if let title = browser.groundTitle(tab) {
+            Button(title) { browser.toggleGround(tab) }
+        }
         CaptureMenuItems(tab: tab)
         // Its page let go of now, as it would be after half an hour unseen:
         // the row keeps its title and picture, and it loads again when gone

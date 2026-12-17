@@ -95,6 +95,65 @@ final class PinFolderColumnTests: XCTestCase {
         _ = one
     }
 
+    func testFolderColorsFollowVisibleRowsAndClearIndependently() throws {
+        let browser = makeBrowser()
+        let (one, two, three, four) = try pinned(browser)
+        let work = try XCTUnwrap(browser.newPinFolder(named: "Work", holding: one, rename: false))
+        let docs = try XCTUnwrap(browser.newPinFolder(named: "Docs", in: work, rename: false))
+        browser.movePin(two, into: docs)
+        let home = try XCTUnwrap(browser.newPinFolder(named: "Home", holding: three, rename: false))
+        let original = browser.pinFolders
+        let rows = described(browser)
+        func bands() -> [UUID: PinFolderBand] { PinFolderBand.pieces(browser.pinRowLines()) }
+        XCTAssertTrue(bands().isEmpty)
+        browser.setPinFolderColor(work, to: 2)
+        browser.setPinFolderColor(home, to: 2)
+        let inherited = bands()
+        XCTAssertEqual(inherited[two.id]?.folder, work)
+        XCTAssertNil(browser.pinFolders.first { $0.id == docs }?.color)
+        XCTAssertEqual(inherited[one.id]?.last, true)
+        XCTAssertEqual(inherited[home]?.first, true, "same color, separate folders")
+        XCTAssertNil(inherited[four.id], "loose pin")
+
+        browser.setPinFolderColor(docs, to: 5)
+        browser.setPinFolderColor(docs, to: -1)
+        browser.setPinFolderColor(docs, to: Spaces.colours.count)
+        browser.setPinFolderColor(UUID(), to: 3)
+        let nested = bands()
+        XCTAssertEqual(nested[docs]?.color, 5)
+        XCTAssertEqual(nested[two.id]?.folder, docs)
+        XCTAssertEqual(nested[one.id]?.folder, work, "the parent's own rows resume its color")
+        XCTAssertEqual(nested[one.id]?.first, true)
+        XCTAssertEqual(described(browser), rows)
+        browser.select(two)
+        browser.setPinFolderFolded(work, true)
+        XCTAssertNil(bands()[docs])
+        XCTAssertEqual(bands()[two.id]?.folder, work, "only the visible ancestor tints the active pin")
+        browser.select(four)
+        XCTAssertEqual(bands()[work]?.last, true)
+        browser.setPinFolderFolded(work, false)
+        XCTAssertEqual(bands(), nested)
+        browser.setPinFolderColor(docs, to: 0)
+        XCTAssertEqual(bands(), inherited)
+        browser.setPinFolderColor(work, to: 0)
+        browser.setPinFolderColor(home, to: 0)
+        XCTAssertEqual(browser.pinFolders, original)
+        XCTAssertTrue(bands().isEmpty)
+    }
+
+    func testLiveFolderColorStopsAtTheLastPost() throws {
+        let browser = makeBrowser()
+        let item = FeedItem(id: UUID(), title: "Post", link: URL(string: "https://example.com/post")!)
+        let live = PinFolder(id: UUID(), name: "News", feed: URL(string: "https://example.com/feed"), items: [item])
+        PinFolders.set(browser.spaceID, [live], from: nil)
+        browser.setPinFolderColor(live.id, to: 3)
+        let pieces = PinFolderBand.pieces(browser.pinRowLines())
+        XCTAssertEqual(pieces[live.id]?.last, false)
+        XCTAssertEqual(pieces[item.id]?.color, 3)
+        XCTAssertEqual(pieces[item.id]?.last, true)
+        XCTAssertEqual(browser.pinFolders.first?.items, [item])
+    }
+
     func testTheColumnDrawsTheFolders() async throws {
         let browser = makeBrowser()
         let (_, two, _, _) = try pinned(browser)
@@ -299,6 +358,84 @@ final class PinFolderColumnTests: XCTestCase {
         XCTAssertFalse(FolderPeek.isShown)
     }
 
+    /// Open pins stay under a folded folder (#1603), in a real window's
+    /// model: pins brought back from the last session stay folded away
+    /// until opened; opened, they stay under the heading once you leave
+    /// them; ⌘W (close) puts one back in, still in the folder, and the
+    /// window is told so, only while the switch is on.
+    func testAFoldedFolderKeepsTheOpenPinsInView() throws {
+        let browser = makeBrowser()
+        let (one, two, three, four) = try pinned(browser)
+        let work = try XCTUnwrap(browser.newPinFolder(named: "Work", holding: one, rename: false))
+        browser.movePin(two, into: work)
+        browser.movePin(three, into: work)
+        browser.setPinFolderFolded(work, true)
+        browser.prefs.folderKeepsOpen = true
+        XCTAssertEqual(described(browser), ["folder 0 Work", "pin 0 four"], "not opened since they came back")
+
+        // Brought back, then opened, then left: still under the heading.
+        browser.select(two)
+        XCTAssertFalse(two.asleep)
+        browser.select(four)
+        XCTAssertEqual(described(browser), ["folder 0 Work", "pin 1 two", "pin 0 four"])
+
+        // ⌘W on it: back in the folder, still in it.
+        browser.select(two)
+        browser.close(two)
+        XCTAssertTrue(two.asleep)
+        XCTAssertNotEqual(browser.active?.id, two.id)
+        XCTAssertEqual(described(browser), ["folder 0 Work", "pin 0 four"])
+        XCTAssertEqual(browser.pinFolders.first { $0.id == work }?.collapsed, true)
+        XCTAssertEqual(two.pinFolder, work, "still in the folder")
+
+        // The switch off: as before, only the page in front.
+        browser.select(two)
+        browser.select(three)
+        browser.select(four)
+        XCTAssertEqual(described(browser), ["folder 0 Work", "pin 1 two", "pin 1 three", "pin 0 four"])
+        browser.prefs.folderKeepsOpen = false
+        XCTAssertEqual(described(browser), ["folder 0 Work", "pin 0 four"])
+
+        // A pin put away out of sight tells the window, only with the
+        // switch on: the same put-away says one thing more than with it off.
+        var told = 0
+        let hearing = browser.objectWillChange.sink { told += 1 }
+        defer { hearing.cancel() }
+        three.rest()
+        let off = told
+        browser.prefs.folderKeepsOpen = true
+        told = 0
+        two.rest()
+        XCTAssertGreaterThan(told, off)
+        XCTAssertEqual(described(browser), ["folder 0 Work", "pin 0 four"])
+    }
+
+    /// ⌘W on a pin showing one of Search's own pages (History), with Pins
+    /// stay on their site off: there is no page to let go of, but the pin
+    /// goes back in its folded folder all the same, and comes out once
+    /// opened again (#1603).
+    func testAPinOnSearchsOwnPageGoesBackInOnCommandW() throws {
+        let browser = makeBrowser()
+        let (one, _, _, front) = try pinned(browser)
+        browser.prefs.pinsGoHome = false
+        browser.prefs.pinsPeek = false
+        browser.prefs.folderKeepsOpen = true
+        let work = try XCTUnwrap(browser.newPinFolder(named: "Work", holding: one, rename: false))
+        browser.setPinFolderFolded(work, true)
+        browser.select(one)
+        one.show(InternalPage(.history))
+        XCTAssertNil(one.address)
+        browser.select(front)
+        XCTAssertEqual(described(browser).first { $0.hasPrefix("pin 1") }, "pin 1 \(one.title)", "open, so in view")
+        browser.select(one)
+        browser.close(one)
+        XCTAssertNotEqual(browser.active?.id, one.id)
+        XCTAssertFalse(described(browser).contains { $0.hasPrefix("pin 1") }, "put away with ⌘W")
+        browser.select(one)
+        browser.select(front)
+        XCTAssertTrue(described(browser).contains { $0.hasPrefix("pin 1") }, "opened again")
+    }
+
     /// A pin never looked at stays so across a quit: the session says it
     /// (Session.Entry.unseen), only for it, and a session without the key,
     /// older or another version's, reads as before.
@@ -347,9 +484,11 @@ final class PinFolderColumnTests: XCTestCase {
         let prefs = Shared.prefs
         let previous = (prefs.sidebar, prefs.usesTabGroups, prefs.splitView, prefs.listsPins, prefs.pinFolders,
                         prefs.usesSpaces, prefs.sharesPins, prefs.pinFolderPeek)
+        let kept = (prefs.folderKeepsOpen, prefs.pinsGoHome, prefs.pinsPeek)
         restorePreferences = {
             (prefs.sidebar, prefs.usesTabGroups, prefs.splitView, prefs.listsPins, prefs.pinFolders,
              prefs.usesSpaces, prefs.sharesPins, prefs.pinFolderPeek) = previous
+            (prefs.folderKeepsOpen, prefs.pinsGoHome, prefs.pinsPeek) = kept
         }
         let browser = Browser(record: WindowRecord())
         browsers.append(browser)

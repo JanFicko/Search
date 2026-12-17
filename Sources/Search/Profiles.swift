@@ -18,9 +18,9 @@ import WebKit
 // moves. Until a second one is made in Settings › Tabs › Profiles, nothing
 // about profiles shows anywhere.
 //
-// Shared by every profile, on purpose: the settings, the extensions (one
-// WKWebExtensionController for the app; one per profile would run each
-// extension's worker once per profile), the passwords in the keychain (as
+// Extensions share one controller until separate extensions are chosen.
+// Each opened profile then loads just its own enabled extensions.
+// Shared by every profile: settings and passwords in the keychain (as
 // Safari's profiles share theirs), and the icons of sites. Each has its own
 // downloads list and downloads button (Loot.of, Fetches.gauge), and each but
 // Personal may have a folder of its own for them (Settings › General › Save
@@ -111,13 +111,13 @@ final class Profiles: ObservableObject {
     static func store(_ id: UUID) -> WKWebsiteDataStore {
         if id == Profile.personalID {
             let shared = Store.websites
-            BrowserProxy.shared.attach(shared)
+            BrowserProxy.shared.attach(shared, profile: id)
             return shared
         }
         if let made = stores[id] { return made }
         let made = WKWebsiteDataStore(forIdentifier: id)
         if Store.keepsSignIns { Store.followSignIns(made) } else { Store.followCookies(made) }
-        BrowserProxy.shared.attach(made)
+        BrowserProxy.shared.attach(made, profile: id)
         stores[id] = made
         return made
     }
@@ -231,12 +231,14 @@ final class Profiles: ObservableObject {
         for space in gone {
             Session.erase(space: space.id, .forGood)
             Pins.forget(space.id)
+            Twins.forget(space.id)
             // A space with sign-ins of its own has a store of its own.
             if space.sharesSignIns != true { Spaces.erase(space.id) }
         }
         Pins.forgetShared(of: id)
         // Their tabs and pins as Backups kept them go too.
         Backups.forget(spaces: gone.map(\.id))
+        if #available(macOS 15.4, *) { Extensions.forgetProfile(id) }
         Spaces.eraseStore(Profiles.stores.removeValue(forKey: id), id: id)
         SharedSignIns.forget(profile: id)
         Profiles.histories.removeValue(forKey: id)?.retire()
@@ -248,6 +250,7 @@ final class Profiles: ObservableObject {
         }
         Shared.forgetDownloadAddresses(of: id)
         Loot.forget(profile: id)
+        Shared.fetches.forgetGauge(of: id)
         Store.settings.removeObject(forKey: "space.current.\(id.uuidString)")
         list.removeAll { $0.id == id }
         write()
@@ -485,7 +488,7 @@ struct ProfilesSettings: View {
 
     var body: some View {
         Card {
-            Line("Profiles", "Separate sets of spaces, each with its own sign-ins, history and bookmarks, in windows of their own. Extensions, passwords and settings are shared.") {
+            Line("Profiles", "Separate sets of spaces, each with its own sign-ins, history and bookmarks, in windows of their own. Passwords and settings are shared. Extensions can be kept separate.") {
                 Pill("New Profile…") { ProfileMenu.askNew() }
             }
             ProfileList(browser: browser)

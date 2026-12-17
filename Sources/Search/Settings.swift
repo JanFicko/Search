@@ -25,6 +25,7 @@ struct SettingsPanel: View {
     @Environment(\.asTab) private var asTab
 
     @ObservedObject private var updater = Updater.shared
+    @ObservedObject private var spotify = SpotifyPlayer.shared
     @ObservedObject private var shield = Shield.shared
     @ObservedObject private var sync = Sync.shared
     @ObservedObject private var icloud = ICloudSync.shared
@@ -678,7 +679,7 @@ struct SettingsPanel: View {
         // A row with a switch of its own keeps it on the right, and its
         // lines that count go under it (Roomier tabs › Bigger pinned
         // squares, idea 1484).
-        let under = item.keys.isEmpty ? [] : SettingsIndex.lines(of: item.id).filter(shown)
+        let under = item.hasOwnControl ? SettingsIndex.lines(of: item.id).filter(shown) : []
         return VStack(alignment: .leading, spacing: 0) {
             SettingRow(
                 icon: item.icon,
@@ -828,6 +829,11 @@ struct SettingsPanel: View {
         case "shield": return shield.trouble ?? item.detail
         case "updates.version": return versionDetail
         case "arc.import": return arcHere ? item.detail : "Arc isn't on this Mac. Bring Things Over can read an export"
+        case SpotifyPlayer.settingKey:
+            // Denied once in macOS's question: say where to allow it again.
+            return prefs.showsSpotifyPlayer && spotify.permission == .denied
+                ? "macOS didn't allow it: System Settings › Privacy & Security › Automation"
+                : item.detail
         default: return item.detail
         }
     }
@@ -841,7 +847,7 @@ struct SettingsPanel: View {
         // Always there now, with nothing to set: what the find field says.
         if item.kind == .note {
             Always()
-        } else if item.keys.isEmpty, !SettingsIndex.lines(of: item.id).isEmpty {
+        } else if !item.hasOwnControl, !SettingsIndex.lines(of: item.id).isEmpty {
             lines(of: item)
         } else {
             pageControl(item)
@@ -969,9 +975,13 @@ struct SettingsPanel: View {
                 Pill("Change…") { chooseFolder(from: prefs.downloads).map { prefs.downloads = $0 } }
             }
         case "downloads.ask": Switch(on: $prefs.asksWhereToSave)
+        case "downloads.rememberFolder": Switch(on: $prefs.remembersDownloadFolder)
         case "downloads.twice": Switch(on: $prefs.warnsDownloadingTwice)
         case "downloads.button": Switch(on: $prefs.alwaysShowsDownloads)
         case "downloads.icons": Switch(on: $prefs.downloadIcons)
+        case "downloads.speed": Switch(on: $prefs.showsDownloadSpeed)
+        case "tabs.numberStays": Switch(on: $prefs.tabNumberStays)
+        case "field.bookmarksAfter": Switch(on: $prefs.bookmarksAfterHistory)
         case "downloads.screenshots": ScreenshotsSwitch(prefs: prefs)
         case "downloads.open":
             Picker("Open Downloads", selection: $prefs.downloadsOpening) {
@@ -1002,7 +1012,11 @@ struct SettingsPanel: View {
                      ))
         case "sidebar.hides": Switch(on: $prefs.sideHides)
         case "sidebar.slides": Switch(on: $prefs.slidesColumn)
+        case SpotifyPlayer.settingKey: Switch(on: $prefs.showsSpotifyPlayer)
+        case SpotifyRowStyle.key:
+            Segmented(options: SpotifyRowStyle.allCases.map { ($0, $0.title) }, selection: $prefs.spotifyRowStyle)
         case "sidebar.foldIcons": Switch(on: $prefs.foldsToIcons)
+        case "sidebar.icons.pills": Switch(on: $prefs.openedIconPills)
         case "sidebar.icons.crossMiddle": Switch(on: $prefs.iconCrossInMiddle)
         case "sidebar.foldStays": Switch(on: $prefs.foldStaysPut)
         case "fold.saysOpenedBehind": Switch(on: $prefs.saysOpenedBehind)
@@ -1030,6 +1044,7 @@ struct SettingsPanel: View {
                                         selection: Binding(get: { prefs.addressPlace },
                                                            set: { place in withAnimation(Motion.glide) { prefs.addressPlace = place } }))
         case "window.glass": Switch(on: $prefs.glass)
+        case "window.glass.pages": Switch(on: $prefs.glassPages)
         case "window.glass.style": Segmented(options: GlassStyle.allCases.map { ($0, $0.title) }, selection: $prefs.glassStyle)
         case "window.glass.clear": Slider(value: $prefs.glassClear, in: 0...1).controlSize(.small).frame(width: 160)
         case "window.glass.grain": Slider(value: $prefs.glassGrain, in: 0...1).controlSize(.small).frame(width: 160)
@@ -1051,17 +1066,31 @@ struct SettingsPanel: View {
                 get: { prefs.roomySquares },
                 set: { on in withAnimation(Motion.glide) { prefs.roomySquares = on } }
             ))
+        case "pins.corner":
+            Segmented(options: PinCorner.allCases.map { ($0, $0.title) },
+                      selection: Binding(get: { prefs.pinCorner },
+                                         set: { corner in withAnimation(Motion.quick) { prefs.pinCorner = corner } }))
+        case "pins.size":
+            Segmented(options: PinSize.allCases.map { ($0, $0.title) },
+                      selection: Binding(get: { prefs.pinSize },
+                                         set: { size in withAnimation(Motion.quick) { prefs.pinSize = size } }))
         case "sidebar.foldButton": Switch(on: $prefs.foldButton)
         case "sidebar.narrowIcons":
             Switch(on: Binding(
                 get: { prefs.narrowsToIcons },
                 set: { on in withAnimation(Motion.glide) { prefs.narrowsToIcons = on; if !on { prefs.narrowed = false } } }
             ))
+        case "sidebar.narrowIcons.helm":
+            Switch(on: Binding(
+                get: { prefs.stripHelm },
+                set: { on in withAnimation(Motion.glide) { prefs.stripHelm = on } }
+            ))
         case "sidebar.doorsUp":
             Switch(on: Binding(
                 get: { prefs.doorsUp },
                 set: { on in withAnimation(Motion.glide) { prefs.doorsUp = on } }
             ))
+        case "sidebar.still": Switch(on: $prefs.columnStill)
         case "sidebar.evenHelm":
             Switch(on: Binding(
                 get: { prefs.evenHelm },
@@ -1086,9 +1115,6 @@ struct SettingsPanel: View {
         case "bookmarks.bar": Switch(on: $prefs.bookmarksBar)
         case "bookmarks.iconsOnly": Switch(on: $prefs.bookmarksIconsOnly)
         case "bookmarks.newTabOnly": Switch(on: $prefs.bookmarksNewTabOnly)
-        case "bookmarks.fromMenu":
-            Ticks(items: [("Bookmark", $prefs.bookmarksFromMenu),
-                          ("Go to selected address", $prefs.goToSelection)])
         case "bookmarks.side":
             Switch(on: Binding(
                 get: { prefs.bookmarksInSidebar },
@@ -1118,6 +1144,7 @@ struct SettingsPanel: View {
         case "tabs.newPrivate": Switch(on: $prefs.newTabsArePrivate)
         case "tabs.newEveryTime": Switch(on: $prefs.newTabEveryTime)
         case "tabs.newAfterCurrent": Switch(on: $prefs.newTabAfterCurrent)
+        case "tabs.groupCommandLinks": Switch(on: $prefs.groupsCommandLinks)
         case "tabs.keepWindow": Switch(on: $prefs.keepWindowAfterLast)
         case "tabs.closeWindowWithPage": Switch(on: $prefs.closesWindowWithLastPage)
         case "tabs.closeUnderField": Switch(on: $prefs.closeUnderField)
@@ -1148,6 +1175,7 @@ struct SettingsPanel: View {
             }
         case "tabs.sleep.dim": Switch(on: $prefs.dimsSleepingTabs)
         case "tabs.sleep.dimWaitingPins": Switch(on: $prefs.dimsWaitingPins)
+        case "tabs.keepAwakeRing": Switch(on: $prefs.ringsKeptAwakeTabs)
         case "tabs.sleep.selfSaving": Switch(on: $prefs.sleepsSelfSaving)
         case "pins.colours": Switch(on: $prefs.pinColours)
         case "tabs.memory": Switch(on: $prefs.showsTabMemory)
@@ -1162,6 +1190,7 @@ struct SettingsPanel: View {
             .pickerStyle(.menu)
             .fixedSize()
         case "tabs.shortcuts": Switch(on: $prefs.showsTabShortcuts)
+        case "tabs.groupColourBelow": Switch(on: $prefs.showsGroupColourBelowTabs)
         case "tabs.copySelectedAddresses": Switch(on: $prefs.copiesSelectedTabAddresses)
         case "tabs.address":
             Switch(on: Binding(
@@ -1217,6 +1246,7 @@ struct SettingsPanel: View {
         case "links.little": ExternalLinkDestination(little: $prefs.littleLinks, usesSpaces: prefs.usesSpaces)
         case "links.little.tabs": Switch(on: $prefs.linksFindTabs)
         case "float.style": Segmented(options: FloatStyle.allCases.map { ($0, $0.title) }, selection: $prefs.floatStyle)
+        case YouTubePiPSkip.key: Switch(on: $prefs.floatYouTubeSkipAd)
         case "float.own":
             Segmented(options: FloatOwn.allCases.map { ($0, $0.title) }, selection: $prefs.floatOwn, wide: true)
                 .frame(maxWidth: 340)
@@ -1272,6 +1302,7 @@ struct SettingsPanel: View {
         case "signins.manage": Pill("Choose…") { query = ""; page = .signIns }
         case "spaces.commandNumbers": Switch(on: $prefs.spacesOnCommand)
         case "profiles": Pill("New Profile…") { ProfileMenu.askNew() }
+        case "profiles.extensions": Switch(on: $prefs.profileExtensions)
         case "profiles.oneWindow": Switch(on: $prefs.profilesInOneWindow)
         case "spaces.links": Switch(on: $prefs.sendsLinksToSpaces)
         case "spaces.buttons": Switch(on: $prefs.spaceButtons)
@@ -1284,8 +1315,10 @@ struct SettingsPanel: View {
         case "links.ask": Switch(on: $prefs.asksSpaceForLinks)
         case "pins.sameTab": Switch(on: $prefs.pinsSameTab)
         case "pins.list": Switch(on: $prefs.listsPins)
+        case "pins.listedTiles": Switch(on: $prefs.listedPinsTiles)
         case "pins.folderPeek": Switch(on: $prefs.pinFolderPeek)
         case "tabs.preview": Switch(on: $prefs.tabPreviews)
+        case "pins.folderKeepsOpen": Switch(on: $prefs.folderKeepsOpen)
         case "pins.slash": Switch(on: $prefs.pinSlash)
         case "pins.commandNewTab": Switch(on: $prefs.pinCommandOpensTab)
         case "pins.linksNewTab": Switch(on: $prefs.pinLinksOpenTabs)
@@ -1382,6 +1415,7 @@ struct SettingsPanel: View {
             .pickerStyle(.menu)
             .fixedSize()
         case "links.peek.stays": Switch(on: $prefs.peekStays)
+        case "links.peek.mission": Switch(on: $prefs.peekMissionControl)
         case "links.optionSplit": Switch(on: $prefs.optionClickSplits)
         case "split.controls": Switch(on: $prefs.splitControls)
         case "tabs.dropOnto": Switch(on: $prefs.splitsOnDrop)
@@ -1394,6 +1428,13 @@ struct SettingsPanel: View {
         case "swipe.taps": Switch(on: $prefs.swipeTaps)
         case "autoscroll": Switch(on: $prefs.autoScroll)
         case "wheel.smooth": Switch(on: $prefs.wheelGlides)
+        case "wheel.zoom": Switch(on: $prefs.wheelZoom)
+        case "bookmarks.fromMenu":
+            VStack(alignment: .leading, spacing: 6) {
+                Ticks(items: [("Bookmark", $prefs.bookmarksFromMenu),
+                              ("Go to selected address", $prefs.goToSelection)])
+                Ticks(items: [("Open in another browser", $prefs.offersOtherBrowsers)])
+            }
         case "launcher.on": Switch(on: $prefs.launcher)
         case "launcher.key": LauncherKeyBox(prefs: prefs)
         case "launcher.little": Switch(on: $prefs.launcherLittle)
@@ -1430,7 +1471,7 @@ struct SettingsPanel: View {
             keywordEditor
             // What ⌘T opens to, and the way back after an extension took
             // it. Only there while an extension offers a page.
-            if !searched { HomePageLine() }
+            if !searched { HomePageLine(profile: browser.profileID) }
         case "shield":
             if let trouble = shield.trouble {
                 Rule()
@@ -1686,7 +1727,7 @@ struct SettingsPanel: View {
 
     /// Says so when a password manager extension has taken the saving over.
     private var savingDetail: String {
-        if #available(macOS 15.4, *), let name = Extensions.shared.passwordSavingTakenBy {
+        if #available(macOS 15.4, *), let name = Extensions.of(browser.profileID).passwordSavingTakenBy {
             return "\(name) does the saving; it asked Search not to offer"
         }
         if prefs.applePasswords, prefs.savesToApplePasswords {

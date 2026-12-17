@@ -105,22 +105,36 @@ struct AddressLine: View {
         @State private var line = ViewAnchor.Box()
         @State private var options = ViewAnchor.Box()
 
-        private var address: String { tab.page?.url.absoluteString ?? tab.address?.absoluteString ?? "" }
+        private var pageURL: URL? { tab.page?.url ?? tab.address }
+        private var address: String { pageURL?.absoluteString ?? "" }
 
         /// With Show only the site: the host without www., for a web page;
         /// anything else as it is.
+        /// Read left to right whatever its letters, as the fields are: a host
+        /// that starts with a right-to-left label otherwise turns the whole
+        /// line around, and its labels read in another order.
         private var shown: String {
-            guard prefs.siteOnlyAddress, tab.isWeb, let host = URL(string: address)?.host(), !host.isEmpty else { return address }
-            return host.hasPrefix("www.") ? String(host.dropFirst(4)) : host
+            let text = pageURL.map { Address.displayed($0, siteOnly: prefs.siteOnlyAddress && tab.isWeb) } ?? ""
+            return text.allSatisfy(\.isASCII) ? text : "\u{200E}" + text
         }
 
         /// Arc's line: only the site, with no field around it at rest.
         private var bare: Bool { prefs.siteOnlyAddress && tab.isWeb && !address.isEmpty }
 
-        private var label: some View {
+        /// The words, and dragged out, the page's link (#2447). Nothing to
+        /// drag on Search's own pages or in a tab with nothing in it.
+        @ViewBuilder private var label: some View {
+            if let link = Browser.draggedLink(URL(string: address), named: Browser.ownTitle(of: tab)) {
+                words.onDrag { link }
+            } else {
+                words
+            }
+        }
+
+        private var words: some View {
             Text(address.isEmpty ? "Search or enter address" : shown)
                 .font(.system(size: bare ? 13 : 12, weight: bare ? .medium : .regular))
-                .foregroundStyle(address.isEmpty ? Palette.faint : bare ? Palette.ink : Palette.muted)
+                .foregroundStyle(address.isEmpty ? greys.faint : bare || prefs.highContrastText ? Palette.ink : greys.muted)
                 .lineLimit(1)
                 .truncationMode(.middle)
                 // Where it is drawn, for the bench (`columnscroll`). Test runs only.
@@ -254,7 +268,7 @@ struct AddressLine: View {
             Button(action: action) {
                 Image(systemName: symbol)
                     .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(Palette.muted)
+                    .foregroundStyle(greys.muted)
                     .frame(width: 22, height: 22)
                     .contentShape(Rectangle())
             }

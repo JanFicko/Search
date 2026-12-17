@@ -60,6 +60,7 @@ enum SpacesExport {
         var id: String
         var name: String
         var parent: String?
+        var color: Int?
         /// A live folder's feed, and its posts as last fetched.
         var feed: String?
         var items: [Link]?
@@ -108,7 +109,7 @@ enum SpacesExport {
     @MainActor
     static func gather(_ space: SearchSpace, rows: [Session.Shape]) -> Space {
         let folders = PinFolders.folders(space.id).map { folder in
-            Folder(id: folder.id.uuidString, name: folder.name, parent: folder.parent?.uuidString,
+            Folder(id: folder.id.uuidString, name: folder.name, parent: folder.parent?.uuidString, color: folder.color,
                    feed: folder.feed?.absoluteString,
                    items: folder.feed == nil ? nil : (folder.items ?? []).map { Link(title: $0.title, url: $0.link.absoluteString) })
         }
@@ -292,7 +293,7 @@ enum SpacesExport {
                 guard seen.count < 64 else { return nil }
                 let items = nodes(in: folder.id, seen: seen.union([folder.id]))
                     + (folder.items ?? []).compactMap { item($0.title, $0.url) }.map(ArcSidebar.Node.item)
-                return items.isEmpty ? nil : .folder(.init(title: folder.name, items: items))
+                return items.isEmpty ? nil : .folder(.init(title: folder.name, items: items, color: folder.color))
             }
             let rows = space.pins.filter { pin in
                 pin.listed && (parent == nil ? pin.folder.map { !known.contains($0) } ?? true : pin.folder == parent)
@@ -386,5 +387,20 @@ final class SpacesExportChooser: NSObject {
         panel.allowedContentTypes = [json ? .json : .html]
         let stem = (panel.nameFieldStringValue as NSString).deletingPathExtension
         panel.nameFieldStringValue = stem + (json ? ".json" : ".html")
+    }
+}
+
+extension SpacesExport.Folder {
+    private enum Keys: String, CodingKey { case id, name, parent, color, feed, items }
+
+    /// A color that doesn't read is None, never the whole file.
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: Keys.self)
+        id = try c.decode(String.self, forKey: .id)
+        name = try c.decode(String.self, forKey: .name)
+        parent = try c.decodeIfPresent(String.self, forKey: .parent)
+        color = try? c.decodeIfPresent(Int.self, forKey: .color)
+        feed = try c.decodeIfPresent(String.self, forKey: .feed)
+        items = try c.decodeIfPresent([SpacesExport.Link].self, forKey: .items)
     }
 }

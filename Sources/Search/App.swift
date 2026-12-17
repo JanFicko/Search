@@ -338,6 +338,29 @@ struct SearchApp: App {
                 Button(browser.prefs.actualSizeTitle) { browser.resetZoom() }
                     .shortcut("view.actualSize")
                 Divider()
+                // The same choice as Settings › About › Developer › Inspect
+                // with, for switching on the go. Picking one swaps the
+                // inspector on the page too.
+                if let package = DevToolsPackages.shared.inspectingPrimary {
+                    Picker("Inspect with", selection: Binding(
+                        get: { DevToolsPackages.shared.prefersWebInspector ? "web" : package.offer.id },
+                        set: { chosen in
+                            let web = chosen == "web"
+                            // Swapped only where one is up: choosing doesn't
+                            // open an inspector on a page that had none.
+                            let page = browser.active.flatMap { $0.isWeb ? $0.built : nil }
+                            let wasOpen = page.map { Browser.webInspectorOpen(on: $0) || DevToolsPackages.shared.packageOpen(on: $0) } ?? false
+                            DevToolsPackages.shared.prefersWebInspector = web
+                            if let page, wasOpen {
+                                if web { browser.showWebInspector(on: page) }
+                                else { DevToolsPackages.shared.open("devtools", in: browser) }
+                            }
+                        }
+                    )) {
+                        Text("Web Inspector").tag("web")
+                        Text(package.offer.name).tag(package.offer.id)
+                    }
+                }
                 // The Web Inspector, on the keys Chrome and Arc use (see Inspector.swift).
                 // A developer tools package that inspects, when it is the one
                 // View › Developer uses, takes these three keys; Web
@@ -1349,14 +1372,14 @@ struct ContentView: View {
             }
             .overlay(alignment: .bottom) { bars }
             .overlay {
-                // Over the page only: the column, the strip and the bookmarks
-                // bar stay as they are, uncovered and in reach.
-                PeekLayer(browser: browser)
-                    .padding(.leading, sideOnRight ? 0 : chrome.width)
-                    .padding(.trailing, sideOnRight ? chrome.width : 0)
-                    .padding(.top, chrome.height)
-                    // From the window's own top edge, as the page is:
-                    // the title bar's band is page too.
+                // The peeks over the page, and their Mission Control over the
+                // whole window: the layer knows where the page sits, so the
+                // peeks can move out from it to the grid.
+                PeekLayer(browser: browser,
+                          pageInsets: EdgeInsets(top: chrome.height,
+                                                 leading: sideOnRight ? 0 : chrome.width,
+                                                 bottom: 0,
+                                                 trailing: sideOnRight ? chrome.width : 0))
                     .ignoresSafeArea()
             }
             .overlay { field }
@@ -1412,13 +1435,13 @@ struct ContentView: View {
             .environment(\.washStrength, browser.washStrength)
             // The live tab as a pane of Liquid Glass, where the Mac has it.
             .environment(\.liquidTabs, browser.prefs.liquidTabs && LiquidTab.available)
+            .environment(\.pinCorner, browser.prefs.pinCorner.ratio)
             // The field comes on its spring, and goes quickly: once Return
             // is pressed the page is on its way, and the field is not what
             // there is to watch.
             .animation(browser.fieldShowing ? Motion.settle : Motion.quick, value: browser.fieldShowing)
-            // The menu bar brought down in full screen takes the top: the bars
-            // start under it (see FullScreenReveal), unless Settings has it
-            // lie over them, the page kept still (#2112).
+            // Follow the native title bar in full screen. The page stays in
+            // place when the menu bar overlays it or the buttons sit beside the tabs.
             .padding(.top, browser.revealPush)
             .ignoresSafeArea()
             .background(windowSetup)
@@ -1430,6 +1453,7 @@ struct ContentView: View {
                 browser.paintGround(window)
             }
             .onChange(of: browser.glassy) { _, _ in browser.paintGround(window) }
+            .onChange(of: browser.prefs.glassPages) { _, _ in browser.paintGround(window) }
             .onChange(of: browser.fullScreen) { _, _ in browser.paintGround(window) }
             // Square corners with the column folded away (see WindowCorners):
             // from the moment ⌘S gives the page the column's room.
@@ -1486,6 +1510,12 @@ struct ContentView: View {
             .onReceive(NotificationCenter.default.publisher(for: NSWindow.didDeminiaturizeNotification)) { note in
                 if let window, (note.object as? NSWindow) === window { browser.windowReturned() }
             }
+            .onReceive(NotificationCenter.default.publisher(for: NSWindow.didMoveNotification)) { note in
+                if ours(note) != nil { browser.windowMoved() }
+            }
+            .onReceive(NotificationCenter.default.publisher(for: NSWindow.didChangeOcclusionStateNotification)) { note in
+                if ours(note) != nil { browser.windowVisibilityChanged() }
+            }
             .onReceive(NotificationCenter.default.publisher(for: NSWindow.didResignKeyNotification)) { note in
                 if let window, (note.object as? NSWindow) === window {
                     browser.tabSwitcher.cancel()
@@ -1510,6 +1540,7 @@ struct ContentView: View {
             .onReceive(NotificationCenter.default.publisher(for: NSWindow.didEnterFullScreenNotification)) { note in
                 if let window = ours(note) {
                     browser.fullScreen = window.styleMask.contains(.fullScreen)
+                    if browser.fullScreen { FullScreenReveal.of(window, browser: browser).entering() }
                     browser.paintGround(window)
                 }
             }
@@ -2066,6 +2097,19 @@ struct ContentView: View {
     /// put a key through the app's own path — each window's own.
     static var keyHooks: [ObjectIdentifier: (NSEvent) -> NSEvent?] = [:]
 
+    /// Whether the keyboard is in WebKit's Web Inspector: its own web view,
+    /// or a view inside it. WebKit names its classes WKInspector…, as
+    /// Stage.isInspector reads them.
+    static func inInspector(_ responder: NSResponder?) -> Bool {
+        var view = responder as? NSView
+        while let current = view {
+            if String(describing: type(of: current)).hasPrefix("WKInspector") { return true }
+            if current is PageView { return false }
+            view = current.superview
+        }
+        return false
+    }
+
     /// The last key handed to the page before Search acted on it (see
     /// `pageFirst`): if WebKit sends it back unused, it is Search's.
     private static var passed: NSEvent?
@@ -2087,6 +2131,10 @@ struct ContentView: View {
     /// ⌘← and ⌘→ are Search's too while nothing is being typed: WebKit takes
     /// them to scroll the page sideways and never hands them back, so
     /// passing them on left them dead for going back and forward (#324).
+    ///
+    /// The Web Inspector, docked or in its own window, is a page of WebKit's
+    /// and gets the same first turn while it has the keyboard: ⌘F there
+    /// searches the DOM tree, as in Safari, not the page under it (#2519).
     private func pageFirst(_ event: NSEvent, key: String, shifted: Bool) -> Bool {
         let reserved = (key == "t") || (key == "w") || (key == "n" && shifted)
             || ((key == "[" || key == "]" || key == "{" || key == "}") && shifted)
@@ -2094,7 +2142,8 @@ struct ContentView: View {
             || (key == "k" && !shifted)
             || (key == "r" && !shifted && !event.modifierFlags.contains(.option))
             || (!shifted && (event.keyCode == 123 || event.keyCode == 124) && !caretIn(event))
-        guard !reserved, event.window?.firstResponder is PageView else { return false }
+        guard !reserved, event.window?.firstResponder is PageView || ContentView.inInspector(event.window?.firstResponder)
+        else { return false }
         if let passed = ContentView.passed, PageView.same(passed, event) {
             ContentView.passed = nil
             return false
@@ -2226,6 +2275,16 @@ struct ContentView: View {
         guard !ShortcutStore.shared.recording else { return false }
         let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
         let key = event.shortcutCharacters
+        // The Mission Control over the peeks is in front: Escape puts it away
+        // and leaves the peek where it was, and a key typed with nothing held
+        // doesn't reach the page behind it.
+        if browser.peekMission {
+            if event.keyCode == 53 {
+                browser.closePeekMission()
+                return true
+            }
+            if flags.intersection([.command, .option, .control]).isEmpty { return true }
+        }
         if let tab = browser.active, tab.markdown != nil, !browser.peekInFront,
            key == "s", flags == .command || flags == [.command, .shift] {
             if !event.isARepeat { tab.saveMarkdown(as: flags.contains(.shift)) }
@@ -2302,7 +2361,7 @@ struct ContentView: View {
                     browser.dismiss()
                     return true
                 }
-                browser.closePeek()
+                browser.dismissPeek()
                 return true
             }
             if browser.makingSpace {
@@ -2404,11 +2463,12 @@ struct ContentView: View {
         if event.keyCode == 36 || event.keyCode == 76,
            flags.intersection([.command, .shift, .option, .control]) == .command
             || (browser.prefs.splitView && flags.intersection([.command, .shift, .option, .control]) == [.command, .option]),
-           browser.peekInFront, let peek = browser.peekTab, !peek.typing, peek.built?.inputContext == nil {
+           browser.peekInFront, !browser.peekMission, let peek = browser.peekTab, !peek.typing, peek.built?.inputContext == nil {
             browser.keepPeek(beside: flags.contains(.option))
             return true
         }
-        if key == "o", flags.intersection([.command, .shift, .option, .control]) == .command, browser.peekInFront {
+        if key == "o", flags.intersection([.command, .shift, .option, .control]) == .command,
+           browser.peekInFront, !browser.peekMission {
             browser.keepPeek()
             return true
         }
@@ -2523,7 +2583,7 @@ struct ContentView: View {
         // those an extension doesn't get (see ShortcutStore.adopt).
         if #available(macOS 15.4, *), !flags.intersection([.command, .option, .control]).isEmpty,
            KeyCombo(event: event).map({ !ShortcutStore.shared.keepsFromExtensions($0) }) ?? true,
-           Extensions.shared.take(event) {
+           Extensions.front.take(event) {
             return true
         }
 

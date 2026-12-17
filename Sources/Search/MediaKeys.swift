@@ -122,6 +122,7 @@ final class MediaKeys: NSObject, WKScriptMessageHandler {
     /// The frames below the page's own that have played something: looked
     /// in too, an embedded player being a player. The newest few.
     private(set) var frames: [WKFrameInfo] = []
+    private var playingFrames: Set<String> = []
 
     /// Every frame, in Search's world: the page never sees it, and it sees
     /// the page's media and their events as they are.
@@ -139,6 +140,14 @@ final class MediaKeys: NSObject, WKScriptMessageHandler {
         played.add(el);
         if (held.has(el)) { held.delete(el); el.muted = false; }
       }
+      function unhold(e) {
+        // A reused player moving to the next track (a playlist in a background
+        // tab) gets its sound back before play() runs, so WebKit never sees a
+        // muted video trying to start behind another tab.
+        if (!e.isTrusted) return;
+        var el = e.target;
+        if (held.has(el)) { held.delete(el); el.muted = false; }
+      }
       function changed(e) {
         // Unmuted by the page, or its controls, while held: theirs wins.
         if (held.has(e.target) && !e.target.muted) held.delete(e.target);
@@ -152,6 +161,8 @@ final class MediaKeys: NSObject, WKScriptMessageHandler {
           if (!watched.has(el)) {
             watched.add(el);
             el.addEventListener('play', plays, true);
+            el.addEventListener('emptied', unhold, true);
+            el.addEventListener('loadstart', unhold, true);
             el.addEventListener('volumechange', changed, true);
           }
           el.muted = true;
@@ -167,14 +178,20 @@ final class MediaKeys: NSObject, WKScriptMessageHandler {
           if (relay) relay.postMessage('plays');
         }
       }, true);
+      document.addEventListener('emptied', unhold, true);
+      document.addEventListener('loadstart', unhold, true);
       document.addEventListener('volumechange', changed, true);
-      // The page's own document says whether a video of its own is playing,
-      // each time that changes: leaving the tab then reaches for the
-      // floating window only when there is something to float (see
+      // The page's own document and any embedded frame say whether a video
+      // is playing, each time that changes: leaving the tab then reaches for
+      // the floating window only when there is something to float (see
       // Browser.lift). A muted video plays without a sound, so the tab's
       // speaker can't tell. The same videos Isolate.on looks through.
-      if (window.top !== window) return;
+      var fid = window.top === window ? 'main' : Math.random().toString(36).slice(2);
       var playing = false;
+      function sendState(now) {
+        var relay = window.webkit && webkit.messageHandlers && webkit.messageHandlers.officeMedia;
+        if (relay) relay.postMessage({ id: fid, playing: now });
+      }
       function playback(e) {
         // WebKit pausing a silent video as its page goes out of sight is no
         // stop: it floats all the same (see Isolate.watch), and is read
@@ -186,8 +203,7 @@ final class MediaKeys: NSObject, WKScriptMessageHandler {
         }
         if (now === playing) return;
         playing = now;
-        var relay = window.webkit && webkit.messageHandlers && webkit.messageHandlers.officeMedia;
-        if (relay) relay.postMessage(now ? 'playing' : 'still');
+        sendState(now);
       }
       ['play', 'playing', 'pause', 'ended', 'emptied'].forEach(function (name) {
         document.addEventListener(name, playback, true);
@@ -195,6 +211,17 @@ final class MediaKeys: NSObject, WKScriptMessageHandler {
       document.addEventListener('visibilitychange', function () {
         if (document.visibilityState === 'visible') playback();
       }, true);
+      // Clear a subframe's playing flag when it navigates away or is removed
+      // from the host document so tab.playingVideo does not stay stuck true.
+      if (window.top !== window) {
+        var clear = function () {
+          if (!playing) return;
+          playing = false;
+          sendState(false);
+        };
+        window.addEventListener('pagehide', clear);
+        window.addEventListener('beforeunload', clear);
+      }
       // Back from the back-forward cache, the browser has forgotten: said again.
       window.addEventListener('pageshow', function (e) {
         if (!e.persisted) return;
@@ -211,17 +238,18 @@ final class MediaKeys: NSObject, WKScriptMessageHandler {
 
     func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage) {
         let frame = message.frameInfo
-        guard !frame.isMainFrame else {
-            let playing = message.body as? String == "playing"
-            MainActor.assumeIsolated {
-                guard let tab, let web = tab.built, web === message.webView else { return }
-                tab.playingVideo = playing
-            }
-            return
-        }
+        let body = message.body
         MainActor.assumeIsolated {
             // This tab's page only: a controller can be shared.
-            guard let web = tab?.built, web === message.webView else { return }
+            guard let tab, let web = tab.built, web === message.webView else { return }
+            if let state = body as? [String: Any],
+               let fid = state["id"] as? String,
+               let playing = state["playing"] as? Bool {
+                if playing { playingFrames.insert(fid) } else { playingFrames.remove(fid) }
+                tab.playingVideo = !playingFrames.isEmpty
+                return
+            }
+            guard !frame.isMainFrame else { return }
             // Each frame's document says it once.
             frames.append(frame)
             if frames.count > 8 { frames.removeFirst(frames.count - 8) }
@@ -229,5 +257,8 @@ final class MediaKeys: NSObject, WKScriptMessageHandler {
     }
 
     /// The page went: its frames with it.
-    func forget() { frames = [] }
+    func forget() {
+        frames = []
+        playingFrames.removeAll()
+    }
 }

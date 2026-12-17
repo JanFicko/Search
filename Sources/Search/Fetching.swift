@@ -21,7 +21,9 @@ final class FetchEntry: ObservableObject, Identifiable {
     }
 
     let id = UUID()
-    @Published private(set) var state: State = .downloading
+    @Published private(set) var state: State = .downloading {
+        didSet { resetSpeed() }
+    }
     @Published private(set) var name: String
     @Published private(set) var fraction: Double?
     @Published private(set) var completedBytes: Int64 = 0
@@ -33,6 +35,35 @@ final class FetchEntry: ObservableObject, Identifiable {
     @Published private(set) var stalled = false
     var stallAfter: TimeInterval = 10
     private var stallWatch: Task<Void, Never>?
+    private var speedSample: (bytes: Int64, time: TimeInterval)?
+    private var bytesPerSecond: Double?
+
+    var speedLabel: String? {
+        guard let bytesPerSecond else { return nil }
+        let megabytes = bytesPerSecond >= 1_000_000
+        let rate = bytesPerSecond / (megabytes ? 1_000_000 : 1_000)
+        let number = max(rate, 0.1).formatted(.number.precision(.fractionLength(0...1)))
+        return (rate < 0.1 ? "<" : "") + number + (megabytes ? " MB/s" : " KB/s")
+    }
+
+    private func resetSpeed() {
+        speedSample = nil
+        bytesPerSecond = nil
+    }
+
+    /// Sample on the row's existing progress updates. Half a second of
+    /// bytes smooths out bursts without a timer or another redraw.
+    private func measureSpeed(_ completed: Int64, at time: TimeInterval) {
+        guard let sample = speedSample, completed > completedBytes else {
+            speedSample = (completed, time)
+            bytesPerSecond = nil
+            return
+        }
+        let elapsed = time - sample.time
+        guard elapsed >= 0.5 else { return }
+        bytesPerSecond = Double(completed - sample.bytes) / elapsed
+        speedSample = (completed, time)
+    }
 
     private struct PartialFileVersion: Equatable {
         let volume: UInt64
@@ -121,14 +152,20 @@ final class FetchEntry: ObservableObject, Identifiable {
         stallWatch = Task { [weak self] in
             try? await Task.sleep(for: .seconds(wait))
             guard !Task.isCancelled, let self, self.state == .downloading else { return }
+            self.resetSpeed()
             self.stalled = true
         }
     }
 
-    func record(_ progress: Progress, trackFile: Bool = true) {
+    func record(_ progress: Progress, trackFile: Bool = true, at time: TimeInterval = ProcessInfo.processInfo.systemUptime) {
         // Set only on a change: each one draws the download's row again.
         let completed = max(0, progress.completedUnitCount)
         let total = max(0, progress.totalUnitCount)
+        if total > 0 && completed >= total {
+            resetSpeed()
+        } else if state == .downloading, completedBytes != completed {
+            measureSpeed(completed, at: time)
+        }
         if completedBytes != completed {
             completedBytes = completed
             if state == .downloading { watchForStall() }
@@ -242,6 +279,7 @@ final class FetchEntry: ObservableObject, Identifiable {
     }
 
     func resetProgress() {
+        resetSpeed()
         fraction = 0
         completedBytes = 0
         totalBytes = 0
@@ -260,6 +298,7 @@ final class FetchEntry: ObservableObject, Identifiable {
         operationID = UUID()
         errorDescription = nil
         stallWatch?.cancel()
+        resetSpeed()
         stalled = false
         fraction = nil
         completedBytes = 0
@@ -355,8 +394,14 @@ final class Fetches: ObservableObject {
         if let made = gauges[profile] { return made }
         let made = FetchGauge()
         made.listed = entries.contains { $0.profile == profile }
-        gauges[profile] = made
+        // A download can still report progress after its window and
+        // profile have gone (#2118). Don't put its button back.
+        if !Loot.wasDeleted(profile) { gauges[profile] = made }
         return made
+    }
+
+    func forgetGauge(of profile: UUID) {
+        gauges.removeValue(forKey: profile)?.leaving?.cancel()
     }
 
     private func relist() {
@@ -707,7 +752,7 @@ final class Fetches: ObservableObject {
     /// leave a spinning ring behind.
     private func settle(_ profile: UUID, succeeded: Bool) {
         guard !running.values.contains(where: { $0.profile == profile }) else { return measure() }
-        let gauge = gauge(of: profile)
+        guard let gauge = gauges[profile] else { return }
         guard succeeded else {
             gauge.showing = false
             gauge.done = false
@@ -773,7 +818,7 @@ final class Fetches: ObservableObject {
         for (profile, sum) in sums {
             let now: Double? = sum.sized && sum.total > 0
                 ? (Double(sum.completed) / Double(sum.total) * 100).rounded() / 100 : nil
-            let gauge = gauge(of: profile)
+            guard let gauge = gauges[profile] else { continue }
             if now != gauge.fraction { gauge.fraction = now }
         }
     }

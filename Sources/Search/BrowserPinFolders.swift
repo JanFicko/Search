@@ -19,6 +19,12 @@ enum PinRowLine: Identifiable {
         }
     }
 
+    var depth: Int {
+        switch self {
+        case .folder(_, let depth), .pin(_, let depth), .item(_, _, let depth): depth
+        }
+    }
+
     /// For the bench: what it is, how far in, and what it says.
     @MainActor var described: [Any] {
         switch self {
@@ -41,14 +47,18 @@ extension Browser {
 
     /// The pinned rows as drawn, folders and all.
     func pinRowLines() -> [PinRowLine] {
-        Browser.pinRowLines(listedPins, folders: pinFolders, showing: activeID)
+        Browser.pinRowLines(listedPins, folders: pinFolders, showing: activeID, keepsOpen: prefs.folderKeepsOpen)
     }
 
     /// `showing`: the tab in front, drawn even inside a folded folder.
-    static func pinRowLines(_ rows: [Tab], folders: [PinFolder], showing: Tab.ID?) -> [PinRowLine] {
+    /// `keepsOpen`: Settings › Spaces & Pins › Open pins stay under a folded
+    /// folder; the pins open there (Tab.keptInView) are drawn under its
+    /// heading too. Off, nothing is worked out for it.
+    static func pinRowLines(_ rows: [Tab], folders: [PinFolder], showing: Tab.ID?, keepsOpen: Bool = false) -> [PinRowLine] {
         let byID = Dictionary(rows.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+        let kept: Set<UUID> = keepsOpen ? Set(rows.filter(\.keptInView).map(\.id)) : []
         return PinTree.lines(pins: rows.map { ($0.id, $0.everywhere ? nil : $0.pinFolder) },
-                             folders: folders, showing: showing)
+                             folders: folders, showing: showing, kept: kept)
             .compactMap { line -> PinRowLine? in
                 switch line {
                 case .folder(let folder, let depth): return .folder(folder, depth: depth)
@@ -150,6 +160,15 @@ extension Browser {
         savePinFolders(folders)
     }
 
+    func setPinFolderColor(_ id: UUID, to index: Int) {
+        guard Spaces.colours.indices.contains(index) else { return }
+        var folders = pinFolders
+        let color = index == 0 ? nil : index
+        guard let at = folders.firstIndex(where: { $0.id == id }), folders[at].color != color else { return }
+        folders[at].color = color
+        savePinFolders(folders)
+    }
+
     /// Folded or opened, here and in every window.
     func setPinFolderFolded(_ id: UUID, _ folded: Bool) {
         var folders = pinFolders
@@ -166,19 +185,7 @@ extension Browser {
     /// All folder IDs in the subtree rooted at `id` (the folder itself plus
     /// every nested subfolder inside it).
     func pinFolderSubtree(_ id: UUID) -> Set<UUID> {
-        let folders = pinFolders
-        var ids: Set<UUID> = [id]
-        var grew = true
-        while grew {
-            grew = false
-            for folder in folders where !ids.contains(folder.id) {
-                if let parent = folder.parent, ids.contains(parent) {
-                    ids.insert(folder.id)
-                    grew = true
-                }
-            }
-        }
-        return ids
+        PinTree.subtree(id, in: pinFolders).union([id])
     }
 
     /// Whether `id` or any nested subfolder inside it currently holds a pinned tab.
