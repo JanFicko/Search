@@ -35,6 +35,9 @@ struct WindowRecord: Codable {
     /// Its column, or the strip across the top, folded away with ⌘S (see
     /// Fold.swift). Nil, as in any line written before it was kept: shown.
     var folded: Bool?
+    /// Its pins left out of its column and its strip (see Pinless.swift).
+    /// Nil, as in any line written before it was kept: shown.
+    var pinless: Bool?
     /// Last space holding this window’s shared pin pages while a separate sign-in space is open.
     var sharedPinOwner: UUID?
 
@@ -50,6 +53,7 @@ struct WindowRecord: Codable {
         tucked = try? values.decode(Bool.self, forKey: .tucked)
         sharedPinOwner = try? values.decode(UUID.self, forKey: .sharedPinOwner)
         folded = try? values.decode(Bool.self, forKey: .folded)
+        pinless = try? values.decode(Bool.self, forKey: .pinless)
     }
 
     var rect: NSRect? { frame.map(NSRectFromString).flatMap { $0.width > 100 && $0.height > 100 ? $0 : nil } }
@@ -1107,6 +1111,7 @@ enum Browsers {
         record.merge = browser.mergeID
         record.tucked = browser.tucked ? true : nil
         record.folded = browser.folded ? true : nil
+        record.pinless = browser.pinless ? true : nil
         return record
     }
 
@@ -1277,7 +1282,15 @@ enum Browsers {
                     guard let browser = browser(for: window) else { return }
                     saveSoon()
                     // A live resize (a split's divider dragged) fits once it ends.
-                    if name == NSWindow.didResizeNotification, window?.inLiveResize == false { OneWindow.fitTucked(around: browser) }
+                    // Animated zoom/Fill emits rapid didResize notifications; coalesce fitTucked.
+                    if name == NSWindow.didResizeNotification, window?.inLiveResize == false {
+                        fitTuckedTicket += 1
+                        let ticket = fitTuckedTicket
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) { [weak browser] in
+                            guard ticket == fitTuckedTicket, let browser, browser.window?.inLiveResize == false else { return }
+                            OneWindow.fitTucked(around: browser)
+                        }
+                    }
                 }
             })
         }
@@ -1287,6 +1300,7 @@ enum Browsers {
         for name in [NSWindow.didEnterFullScreenNotification, NSWindow.didEndLiveResizeNotification] {
             watching.append(NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { note in
                 MainActor.assumeIsolated {
+                    fitTuckedTicket += 1
                     guard let browser = browser(for: note.object as? NSWindow) else { return }
                     OneWindow.fitTucked(around: browser)
                 }
@@ -1294,6 +1308,7 @@ enum Browsers {
         }
         watching.append(NotificationCenter.default.addObserver(forName: NSWindow.didExitFullScreenNotification, object: nil, queue: .main) { note in
             MainActor.assumeIsolated {
+                fitTuckedTicket += 1
                 guard let browser = browser(for: note.object as? NSWindow) else { return }
                 OneWindow.unfitTucked(around: browser)
             }
@@ -1306,6 +1321,7 @@ enum Browsers {
         })
     }
     nonisolated(unsafe) private static var watching: [Any] = []
+    @MainActor private static var fitTuckedTicket = 0
 }
 
 extension Browser {
