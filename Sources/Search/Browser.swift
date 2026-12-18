@@ -122,6 +122,16 @@ final class Browser: NSObject, ObservableObject {
             linkStatus.dismiss()
             let left = tabs.first { $0.id == old }
             left?.touch()
+            // Let the caller finish using its tab indexes before removing
+            // the field. A draft, a split or a page now owns a real tab.
+            if let left, left.isFloatingPlaceholder, activeID != nil, typed.isEmpty {
+                DispatchQueue.main.async { [weak self, weak left] in
+                    guard let self, let left, left.isFloatingPlaceholder,
+                          let active, active !== left, !splits.contains(where: { $0.contains(left.id) })
+                    else { return }
+                    close(left)
+                }
+            }
             if prefs.splitView, let pair = splits.first(where: { $0.contains(old) }),
                activeID.map({ !pair.contains($0) }) ?? true {
                 for other in tabs where pair.others(than: old).contains(other.id) { other.touch() }
@@ -176,9 +186,17 @@ final class Browser: NSObject, ObservableObject {
         return ids
     }
 
+    var hiddenRowIDs: Set<Tab.ID> {
+        var off = pairedOff
+        if let active, active.isFloatingPlaceholder, !splits.contains(where: { $0.contains(active.id) }) {
+            off.insert(active.id)
+        }
+        return off
+    }
+
     var displayedTabs: [Tab] {
-        guard prefs.splitView, !splits.isEmpty else { return tabs }
-        let off = pairedOff
+        let off = hiddenRowIDs
+        guard !off.isEmpty else { return tabs }
         return tabs.filter { !off.contains($0.id) }
     }
 
@@ -504,6 +522,16 @@ final class Browser: NSObject, ObservableObject {
         didSet {
             if !folded { floatingSidebarHeld = false }
             if folded != oldValue, !isPopup { Browsers.saveSoon() }
+        }
+    }
+    /// The window's pins left out of its column and its strip: a window of
+    /// open tabs alone, as one a tab was dragged out to is in Arc (see
+    /// Pinless.swift). Written down with the window, as the fold is.
+    @Published var pinless = false {
+        didSet {
+            guard pinless != oldValue, !isPopup else { return }
+            Browsers.saveSoon()
+            leaveHiddenPin()
         }
     }
     @Published var peeking = false {
@@ -2849,10 +2877,14 @@ final class Browser: NSObject, ObservableObject {
     /// square's place in the grid is its place in the row.
     /// A split pinned whole is one square, at its first page, showing each
     /// of its pages' icons (see PinSquare).
-    var squarePins: [Tab] { tabs.filter { $0.pin != nil && !pinnedAsRow($0) && standsInRow($0) } }
+    /// None in a window that leaves its pins out (see Pinless.swift).
+    var squarePins: [Tab] {
+        guard !hidesPins else { return [] }
+        return tabs.filter { $0.pin != nil && !pinnedAsRow($0) && standsInRow($0) }
+    }
     /// The pins kept as rows, under the squares (see Tab.listed). None
     /// while the rows are off: they are drawn as squares then.
-    var listedPins: [Tab] { tabs.filter(pinnedAsRow) }
+    var listedPins: [Tab] { hidesPins ? [] : tabs.filter(pinnedAsRow) }
 
     /// A pin drawn as a row under the squares: one kept as a row while the
     /// rows are on.
@@ -2871,6 +2903,12 @@ final class Browser: NSObject, ObservableObject {
     /// each page's icon, or one row; otherwise it leaves the split and is
     /// pinned alone.
     func pin(_ tab: Tab, listed: Bool = false) {
+        // Pinned where pins are left out, it goes from the row: said so,
+        // rather than gone without a word (see Pinless.swift).
+        let hadPin = tab.pin != nil
+        defer {
+            if hidesPins, !hadPin, tab.pin != nil { announce("Pinned. This window leaves its pins out: Window › Show Pins in This Window") }
+        }
         if tab.pin == nil, let members = pinnableSplit(tab) {
             for member in members { pin(member, listed: listed, keepingSplit: true) }
             return
@@ -3208,7 +3246,8 @@ final class Browser: NSObject, ObservableObject {
     /// split can go, pinned together: one half pinned would undo the pair
     /// under the hand.
     func pinsByDrag(_ tab: Tab) -> Bool {
-        tab.pin == nil && !tab.shy && (split(for: tab) == nil || pinnableSplit(tab) != nil)
+        // Nowhere to let it go where its pins are left out.
+        !hidesPins && tab.pin == nil && !tab.shy && (split(for: tab) == nil || pinnableSplit(tab) != nil)
             && tabs.contains { $0.id == tab.id }
     }
 
@@ -3921,6 +3960,7 @@ final class Browser: NSObject, ObservableObject {
     /// (SpacesSpread.swift): every space's panel, or one of Search's own
     /// pages in a single panel in their place, from the tray's buttons.
     @Published var spreadShows: SpreadPlace = .spaces
+    @Published private(set) var spreadZoom: CGFloat = 1
     /// A tab being sent into the Space being made from its context menu.
     var afterSpaceCreated: ((Space) -> Void)?
     /// A link's page, peeked at over this one (see Peek.swift).
@@ -4144,6 +4184,12 @@ final class Browser: NSObject, ObservableObject {
         if !folded, !websitePopup {
             folded = (record ?? Browsers.read().first)?.folded == true
         }
+        // Pins left out as they were, the same way (see Pinless.swift).
+        // Set before its rows are read, so a pin in front there is left
+        // for a tab the window shows (see the end of init).
+        if !websitePopup, !privateWindow {
+            pinless = (record ?? Browsers.read().first)?.pinless == true
+        }
 
         // The History menu lists the last few places: a change to those is
         // passed on to the menu, from the history of whichever space is on
@@ -4229,6 +4275,9 @@ final class Browser: NSObject, ObservableObject {
             // Before the first frame: tabs whose time ran out while Search
             // was quit are gone, rather than drawn and taken away a minute on.
             if !isPopup { closeLeftAlone() }
+            // A pin in front of a window that leaves them out: a tab it
+            // shows instead, once the window is made (see Pinless.swift).
+            if hidesPins { DispatchQueue.main.async { [weak self] in self?.leaveHiddenPin() } }
         }
 
         if let record {
@@ -6862,7 +6911,8 @@ final class Browser: NSObject, ObservableObject {
         if let back = (loose.isEmpty ? others : loose).max(by: { $0.touched < $1.touched }) {
             select(back)
         } else {
-            newTab()
+            let fresh = newTab()
+            fresh.leftByLastClose = prefs.floatingNewTab && fresh.isBlank
         }
     }
 
@@ -6978,6 +7028,7 @@ final class Browser: NSObject, ObservableObject {
                 window?.performClose(nil)
             } else {
                 let fresh = Tab(configuration: Web.configuration(space: spaceID))
+                fresh.leftByLastClose = prefs.floatingNewTab
                 remember(tab, at: 0)
                 tab.close()
                 adopt(fresh)
@@ -7015,9 +7066,12 @@ final class Browser: NSObject, ObservableObject {
         // other tab closed goes back (#1767).
         let onlyPinsBeside = !tabs.contains { $0.id != tab.id && $0.pin == nil }
         let cameFromPin = prefs.closeGoesBack && tabBefore(tab, awake: true)?.pin != nil
-        let backToPin = (tab.isBlank || cameFromPin) && !besideGroups && onlyPinsBeside
+        // Pins a window leaves out are not there to go back to: its last
+        // page leaves a new tab, and its last new tab closes it, as the
+        // only tab of a window does (see Pinless.swift).
+        let backToPin = (tab.isBlank || cameFromPin) && !besideGroups && onlyPinsBeside && !hidesPins
             && tabs.contains { $0.id != tab.id && $0.pin != nil && !$0.asleep }
-        let onlyPins = prefs.newTabAfterLast && !backToPin && onlyPinsBeside
+        let onlyPins = (prefs.newTabAfterLast || hidesPins) && !backToPin && onlyPinsBeside
         let onlyKept = besideGroups && !kept(tab) && !tabs.contains { $0.id != tab.id && !kept($0) }
         if activeID == tab.id, onlyPins || onlyKept {
             if tab.isBlank {
@@ -7028,7 +7082,12 @@ final class Browser: NSObject, ObservableObject {
                 }
                 return
             }
+            if hidesPins, !besideGroups, closesWindow(withPage: tab) {
+                window?.performClose(nil)
+                return
+            }
             let fresh = Tab(configuration: Web.configuration(space: spaceID))
+            fresh.leftByLastClose = prefs.floatingNewTab
             prepare(fresh)
             remember(tab, at: index, partner: partner?.id, onLeft: pair?.isBefore(tab.id, partner?.id) ?? false)
             tab.close()
@@ -7078,17 +7137,20 @@ final class Browser: NSObject, ObservableObject {
             let openPin = backToPin
                 ? (back.flatMap { $0.pin != nil && !$0.asleep ? $0 : nil } ?? tabs.first { $0.pin != nil && !$0.asleep })
                 : nil
-            select(partner ?? openPin ?? before ?? tabs[min(index, tabs.count - 1)])
+            let neighbour = tabs[min(index, tabs.count - 1)]
+            select(partner ?? openPin ?? before
+                   ?? (hides(neighbour) ? tabs.last { !hides($0) && standsInRow($0) } : nil) ?? neighbour)
         }
         rememberSession()
     }
 
     /// Whether closing `tab`, a page, closes its window: it is the window's
     /// only tab, no pin or group beside it, and Settings › Tabs › Close the
-    /// window with its last page is on (#1839).
+    /// window with its last page is on (#1839). Pins the window leaves out
+    /// don't count (see Pinless.swift).
     func closesWindow(withPage tab: Tab) -> Bool {
         prefs.closesWindowWithLastPage && !prefs.keepWindowAfterLast && !isPopup
-            && tabs.count == 1 && tabs.first === tab && !tab.isBlank
+            && tabs.contains { $0 === tab } && tabs.allSatisfy { $0 === tab || hides($0) } && !tab.isBlank
     }
 
     /// The empty tab left where closing it would close the window: its
@@ -8085,7 +8147,7 @@ final class Browser: NSObject, ObservableObject {
     }
 
     private func finishWindowMove(_ moving: [Tab], _ target: Browser?, at point: NSPoint?) {
-        let destination = target ?? Browser(record: WindowRecord(space: spaceID))
+        let destination = target ?? Browser(record: newWindowRecord())
         for tab in moving {
             // With Same tabs in every window, it is there already: that window
             // goes to it, and this one keeps it (see Twins.swift).
@@ -8574,7 +8636,7 @@ final class Browser: NSObject, ObservableObject {
     /// these; number shortcuts also give folded groups a place of their own.
     var shownTabs: [Tab] {
         guard prefs.usesTabGroups else { return displayedTabs }
-        let off = pairedOff
+        let off = hiddenRowIDs
         let buckets = grouping(tabs)
         return tabs.filter { $0.pin != nil && !off.contains($0.id) }
             + tabGroups.flatMap { visible($0, among: buckets[$0.id] ?? [], off: off) }
@@ -8586,17 +8648,19 @@ final class Browser: NSObject, ObservableObject {
     /// Number shortcuts and cycling count the same kinds of pins.
     var tabShortcutTargets: [(id: UUID, tab: Tab)] {
         let all = numberedTabs
-        return prefs.tabKeyPins == .all ? all : all.filter { countsForTabKeys($0.tab) }
+        return prefs.tabKeyPins == .all && !hidesPins ? all : all.filter { countsForTabKeys($0.tab) }
     }
 
+    /// Never a pin the window leaves out: ⌘1 would go to a page with no
+    /// place on screen (see Pinless.swift).
     private func countsForTabKeys(_ tab: Tab) -> Bool {
-        prefs.tabKeyPins.includes(isPin: tab.pin != nil, shownAsRow: pinnedAsRow(tab))
+        !hides(tab) && prefs.tabKeyPins.includes(isPin: tab.pin != nil, shownAsRow: pinnedAsRow(tab))
     }
 
     private var numberedTabs: [(id: UUID, tab: Tab)] {
         let row = displayedTabs
         guard prefs.usesTabGroups else { return row.map { ($0.id, $0) } }
-        let off = pairedOff
+        let off = hiddenRowIDs
         let buckets = grouping(tabs)
         // In an open group, a tab holding no page — put away, asleep, or not
         // opened since launch — is drawn dimmed as closed, so ⌘1–9 counts
@@ -8757,7 +8821,7 @@ final class Browser: NSObject, ObservableObject {
     /// (see leave): ⌘W on a new tab went back to the pin put down before
     /// it, and ⌘W on that pin left a new tab again, for ever (#1656).
     func tabBefore(_ tab: Tab, awake: Bool = false) -> Tab? {
-        let row = tabs.filter { standsInRow($0) && !(awake && $0.pin != nil && $0.asleep) }
+        let row = tabs.filter { standsInRow($0) && !hides($0) && !(awake && $0.pin != nil && $0.asleep) }
         guard let id = tabSwitcher.lastLeft(among: Set(row.map(\.id)), other: tab.id) else { return nil }
         return row.first { $0.id == id }
     }
@@ -8776,7 +8840,7 @@ final class Browser: NSObject, ObservableObject {
     /// were on (TabJumps), at once, with no switcher. Only this space's
     /// tabs; a pin put down wakes, as a click on it would.
     func jumpTab(back: Bool) {
-        let row = Dictionary(tabs.filter(standsInRow).map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        let row = Dictionary(tabs.filter { standsInRow($0) && !hides($0) }.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         guard let id = tabJumps.step(back: back, usable: { row[$0] != nil }), let tab = row[id] else { return }
         select(entry(tab), taking: true)
     }
@@ -8787,7 +8851,7 @@ final class Browser: NSObject, ObservableObject {
     /// left out (#1110). The tab you're on stays, whatever it is.
     private var switcherRow: [Tab.ID] {
         let current = activeSplit?.left ?? activeID
-        let leavesOutPins = prefs.switcherLeavesOutPins
+        let leavesOutPins = prefs.switcherLeavesOutPins || hidesPins
         return tabs.filter { tab in
             standsInRow(tab) && (!leavesOutPins || tab.pin == nil || tab.id == current)
                 && (tab.id == current || !tab.asleep
@@ -9122,7 +9186,7 @@ final class Browser: NSObject, ObservableObject {
 
     /// The pin of this space kept for `url`, or on it.
     func pinned(at url: URL) -> Tab? {
-        let pins = tabs.filter { $0.pin != nil && !$0.shy && !$0.bench }
+        let pins = tabs.filter { $0.pin != nil && !$0.shy && !$0.bench && !hides($0) }
         return pins.first { $0.home.map { Browser.samePage(url, $0) } ?? false }
             ?? pins.first { Browser.samePage(url, $0.address) }
     }
@@ -11167,7 +11231,7 @@ final class Browser: NSObject, ObservableObject {
     func openPages(matching typed: String, front: Bool = false) -> [Suggestion] {
         let needle = typed.trimmingCharacters(in: .whitespaces).lowercased()
         return tabs
-            .filter { (front || $0.id != activeID) && !$0.isBlank }
+            .filter { (front || $0.id != activeID) && !$0.isBlank && !hides($0) }
             .filter { tab in
                 guard !needle.isEmpty else { return true }
                 let address = tab.address.map { Address.pretty($0) } ?? ""
@@ -11504,8 +11568,35 @@ final class Browser: NSObject, ObservableObject {
 
     // MARK: - the page
 
-    func zoom(by factor: CGFloat) { active?.magnify(by: factor) }
-    func resetZoom() { active?.resetZoom() }
+    func zoom(by factor: CGFloat) {
+        if prefs.spreadPages, spacesSpread, spreadShows != .spaces {
+            magnifySpread(by: factor)
+            return
+        }
+        active?.magnify(by: factor)
+    }
+
+    func resetZoom() {
+        if prefs.spreadPages, spacesSpread, spreadShows != .spaces {
+            magnifySpread(to: 1)
+            return
+        }
+        active?.resetZoom()
+    }
+
+    var handlesOwnPageZoom: Bool {
+        if prefs.spreadPages, spacesSpread, spreadShows != .spaces { return true }
+        return active?.page != nil
+    }
+
+    private func magnifySpread(by factor: CGFloat) { magnifySpread(to: spreadZoom * factor) }
+
+    private func magnifySpread(to value: CGFloat) {
+        let wanted = min(3, max(0.4, value))
+        guard abs(wanted - spreadZoom) > 0.004 else { return }
+        spreadZoom = wanted
+        announce("\(Int((wanted * 100).rounded()))%")
+    }
 
     /// ⌘⇧R. The article, and nothing that was arranged around it.
     // MARK: - dark pages
@@ -11554,7 +11645,19 @@ final class Browser: NSObject, ObservableObject {
             tab.arm(hiding: curtain.css(on: curtain.host(of: tab.address)))
             guard let web = tab.built else { continue }
             let host = Dusk.host(of: tab.pageAddress)
-            if Dusk.shared.unsure(host) { duskLook(tab) } else { web.evaluateInSearch(Dusk.shared.update(for: host)) }
+            if Dusk.shared.unsure(host) {
+                // ⇧⌘D taken back on a site dark by itself: the choice is
+                // forgotten, so the site is "unsure" again, and duskLook
+                // passes a darkened tab by. Let go here, or it stayed dark
+                // (#2617).
+                if Dusk.letsGoUnsure(dusked: tab.dusked, shy: tab.shy, native: tab.duskNative) {
+                    web.evaluateInSearch(Dusk.letGo)
+                } else {
+                    duskLook(tab)
+                }
+            } else {
+                web.evaluateInSearch(Dusk.shared.update(for: host))
+            }
         }
     }
 

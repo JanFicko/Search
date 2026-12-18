@@ -1075,6 +1075,11 @@ struct SettingsPanel: View {
                       selection: Binding(get: { prefs.pinSize },
                                          set: { size in withAnimation(Motion.quick) { prefs.pinSize = size } }))
         case "sidebar.foldButton": Switch(on: $prefs.foldButton)
+        case "sidebar.arc":
+            Switch(on: Binding(
+                get: { prefs.arcSidebar },
+                set: { on in withAnimation(Motion.glide) { prefs.arcSidebar = on } }
+            ))
         case "sidebar.narrowIcons":
             Switch(on: Binding(
                 get: { prefs.narrowsToIcons },
@@ -1162,6 +1167,7 @@ struct SettingsPanel: View {
             .labelsHidden()
             .pickerStyle(.menu)
             .fixedSize()
+        case "tabs.outPinless": Switch(on: $prefs.tabsOutPinless)
         case "tabs.mirror": Switch(on: $prefs.mirrorsTabs)
         case "tabs.livePages": Switch(on: $prefs.movesLivePages)
         case "tabs.lazy": Switch(on: $prefs.lazyTabs)
@@ -1261,6 +1267,9 @@ struct SettingsPanel: View {
             .fixedSize()
         case "fullscreen.escapeTwice": Switch(on: $prefs.escapeTwice)
         case "fullscreen.keepsWindow": Switch(on: $prefs.keepsWindow)
+        case InWindowFullScreen.key:
+            if InWindowFullScreen.available { Switch(on: $prefs.fullScreenInWindow) }
+            else { Text("Unavailable on this Mac").foregroundStyle(Palette.muted) }
         case "translate.target":
             if PageTranslator.available { TranslateTargetPicker(prefs: prefs) }
             else { Text("Requires macOS 15").foregroundStyle(Palette.muted) }
