@@ -551,8 +551,15 @@ struct SearchApp: App {
                 Section("Recently Visited") {
                     RecentlyVisited(browser: browser, menu: browser.recentMenu)
                 }
-                if !browser.ghosts.isEmpty {
+                if !browser.ghosts.isEmpty || !browser.recentlyClosedWindows.isEmpty {
                     Section("Recently Closed") {
+                        ForEach(browser.recentlyClosedWindows.prefix(10)) { entry in
+                            Button {
+                                browser.restoreClosedWindow(entry.id)
+                            } label: {
+                                Text("Multiple Tabs (\(entry.tabCount))")
+                            }
+                        }
                         ForEach(browser.recentlyClosed.prefix(10)) { ghost in
                             Button {
                                 browser.reopen(ghost)
@@ -884,16 +891,18 @@ struct ContentView: View {
                 // column's edge keeps free (`side`), which the rows leave.
                 CardHead(scale: displayScale)
                     .frame(height: chrome.height - Metrics.cardGap)
-                    .padding(.leading, sideOnRight ? farGap : chrome.width)
-                    .padding(.trailing, sideOnRight ? chrome.width : farGap)
+                    .padding(.leading, sideOnRight ? farGap + rowsPanelRoom : chrome.width)
+                    .padding(.trailing, sideOnRight ? chrome.width : farGap + rowsPanelRoom)
                     .padding(.top, Metrics.cardGap)
                     .transition(.opacity)
             }
             if toolbarShown {
                 Toolbar(browser: browser, prefs: browser.prefs, ground: rowGround,
                         air: rowsInCard ? 8 : cards && !edgeToEdge ? 0 : 10)
-                    .padding(.leading, sideOnRight ? farGap : side - hiddenEdge)
-                    .padding(.trailing, sideOnRight ? side - hiddenEdge : farGap)
+                    // Beside the side panel rather than over it, with
+                    // Settings' toolbar for the page beside it on.
+                    .padding(.leading, sideOnRight ? farGap + rowsPanelRoom : side - hiddenEdge)
+                    .padding(.trailing, sideOnRight ? side - hiddenEdge : farGap + rowsPanelRoom)
                     .padding(.top, rowsInCard ? Metrics.cardGap : 0)
                     .transition(.opacity)
                     // Over the bookmarks bar under it: the address's
@@ -907,8 +916,8 @@ struct ContentView: View {
             // page's card, or in the card under the address, and no wider.
             if barShown {
                 BookmarksBar(browser: browser, bookmarks: browser.bookmarks, ground: rowGround)
-                    .padding(.leading, sideOnRight ? farGap : side)
-                    .padding(.trailing, sideOnRight ? side : farGap)
+                    .padding(.leading, sideOnRight ? farGap + rowsPanelRoom : side)
+                    .padding(.trailing, sideOnRight ? side : farGap + rowsPanelRoom)
                     .padding(.top, (rowsInCard ? Metrics.cardGap : band) + toolbarHeight)
                     .transition(.opacity)
             }
@@ -1105,10 +1114,35 @@ struct ContentView: View {
     /// The side panel as a card: as the page is.
     private var panelCard: Bool { cards && !edgeToEdge }
 
+    /// The rows above the page stop at the side panel, which rises beside
+    /// them to the window's top (Preferences.panelToolbarBeside), as each
+    /// page of a split has its own row (PaneToolbar).
+    private var panelBeside: Bool {
+        panelUp && browser.prefs.panelToolbarBeside && toolbarShown
+    }
+
+    /// What the rows above the page leave free at the panel's side.
+    private var rowsPanelRoom: CGFloat { panelBeside ? panelRoom : 0 }
+
+    /// The panel's top: under the rows above the page, or beside them where
+    /// the page's card would start with no rows at all.
+    private var panelTop: CGFloat {
+        guard panelBeside else { return chrome.height }
+        return cards ? (edgeToEdge ? 0 : Metrics.cardGap) : band
+    }
+
+    /// The panel's own toolbar (SidePanelToolbar), its foot on the line of
+    /// the page's toolbar's beside it; nought without one.
+    private var panelHead: CGFloat {
+        guard panelBeside, browser.prefs.panelToolbar else { return 0 }
+        return max(0, (rowsInCard ? Metrics.cardGap : 0) + toolbarHeight - panelTop)
+    }
+
     private var sidePanel: some View {
         SidePanelBeside(browser: browser, prefs: browser.prefs, onLeft: sideOnRight,
-                        card: panelCard, width: panelWidth, onDrag: { [edges] in edges.panel = $0 })
-            .padding(.top, chrome.height)
+                        card: panelCard, width: panelWidth, head: panelHead,
+                        onDrag: { [edges] in edges.panel = $0 })
+            .padding(.top, panelTop)
             .padding(.bottom, farGap)
             .padding(sideOnRight ? .leading : .trailing, farGap)
             .frame(maxWidth: .infinity, maxHeight: .infinity,
@@ -1283,22 +1317,25 @@ struct ContentView: View {
                     .padding(.leading, sideOnRight ? 0 : inset)
                     .padding(.trailing, sideOnRight ? inset : 0)
             }
-        } else if browser.prefs.splitView, browser.blankFieldOnWindow {
+        } else if browser.prefs.splitView {
             // Keep the blank page's tiles with its field and use the page's
             // vertical room, with the full window's width.
-            ActiveWindowWidth(windowRoom: windowRoom) { width in
-                let inset = windowFieldInset(for: width)
-                ZStack {
-                    HomeGrid(browser: browser)
-                    Omnibox(browser: browser, over: false, fitted: true, tab: browser.activeID)
+            SwipeSided(side: browser.aheadDrawn) { _ in
+                if let tab = browser.windowBlankID {
+                    ActiveWindowWidth(windowRoom: windowRoom) { width in
+                        let inset = windowFieldInset(for: width)
+                        BlankField(browser: browser, tab: tab)
+                            .padding(.leading, sideOnRight ? 0 : inset)
+                            .padding(.trailing, sideOnRight ? inset : 0)
+                    }
+                    .transaction { $0.animation = nil }
+                    .transition(.opacity)
                 }
-                .padding(.top, chrome.height)
-                .padding(.bottom, farGap)
-                .padding(.leading, sideOnRight ? 0 : inset)
-                .padding(.trailing, sideOnRight ? inset : 0)
             }
-        } else if !browser.prefs.splitView {
-            let column = sidebar && !browser.blankFieldOnWindow ? columnRoom : 0
+            .padding(.top, chrome.height)
+            .padding(.bottom, farGap)
+        } else {
+            let column = sidebar && browser.windowBlankID == nil ? columnRoom : 0
             ZStack {
                 // Keep the arrow cursor across the New Tab canvas and site tiles
                 // when leaving the address field in any direction (#2039).
@@ -1315,8 +1352,7 @@ struct ContentView: View {
                 Omnibox(browser: browser, over: !(browser.active?.isBlank ?? true),
                         high: browser.prefs.newTabFieldHigh && (browser.active?.isBlank ?? true))
             }
-            .padding(.leading, sideOnRight ? 0 : column)
-            .padding(.trailing, sideOnRight ? column : 0)
+            .padding(sideOnRight ? .trailing : .leading, column)
         }
     }
 
