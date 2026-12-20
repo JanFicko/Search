@@ -143,7 +143,11 @@ enum Web {
             ClickIDs.apply(to: config.preferences, shy: shy)
         }
         HTTPSFirst.apply(to: config)
+        // Answers nothing but a site let reach this Mac's servers; it can't
+        // be added once the view is made.
+        MainActor.assumeIsolated { config.setURLSchemeHandler(LocalServers.shared, forURLScheme: LocalServers.scheme) }
         if Store.testing, !Store.measuring { config.preferences.inactiveSchedulingPolicy = .none }
+        systemAndWebFonts(config.preferences)
         inspector(config.preferences)
         backspaceStays(config.preferences)
         tabLinks(config.preferences)
@@ -227,6 +231,15 @@ enum Web {
     @MainActor static func inspectable(_ web: WKWebView) {
         if #available(macOS 13.3, *) { web.isInspectable = true }
         inspector(web.configuration.preferences)
+    }
+
+    /// Keep sites from seeing user-installed fonts. This also avoids
+    /// missing canvas glyphs in WebKit's local font fallback (#2497).
+    static func systemAndWebFonts(_ preferences: WKPreferences) {
+        let set = NSSelectorFromString("_setShouldAllowUserInstalledFonts:")
+        guard preferences.responds(to: set), let method = preferences.method(for: set) else { return }
+        typealias Setter = @convention(c) (AnyObject, Selector, Bool) -> Void
+        unsafeBitCast(method, to: Setter.self)(preferences, set, false)
     }
 
     static func inspector(_ preferences: WKPreferences, on: Bool = true) {
@@ -434,6 +447,10 @@ final class Tab: ObservableObject, Identifiable, HandsKeysBack {
     /// A typed address may go into history alongside the page it redirects
     /// to, but only if it was this navigation that reached that page.
     var typedAddress: (url: URL, at: Date, navigation: WKNavigation?)?
+    /// An address typed with no scheme that the field sent to https://
+    /// (Address.url): tried over http:// once if https:// can't connect
+    /// (HTTPSGuess, #2618). Cleared once used or replaced.
+    var httpsGuess: URL?
 
     func finishTypedAddress(_ navigation: WKNavigation?) -> URL? {
         guard let navigation, let typedAddress, typedAddress.navigation === navigation else { return nil }
@@ -1045,6 +1062,7 @@ final class Tab: ObservableObject, Identifiable, HandsKeysBack {
     var onCodeFocus: ((Tab, WKFrameInfo, String?) -> Void)?
     /// A box that takes something other than a sign-in.
     enum Fill: Equatable {
+        case generate(String, needsAccount: Bool)
         /// A detail on your own card in Contacts (MeCard): its kind, as
         /// autocomplete names it ("email", "postal-code"…), and the page's
         /// number for the box, which a pick has to find the caret still in.
@@ -1055,7 +1073,9 @@ final class Tab: ObservableObject, Identifiable, HandsKeysBack {
     }
     /// The login and its HTTPS origin for Apple Passwords, taken before the
     /// form can take the tab to a different page.
-    var onCredentials: ((Tab, Login, String?) -> Void)?
+    /// Then whether it may only update an account, and whether Apple
+    /// Passwords should ask for the name rather than use the login's.
+    var onCredentials: ((Tab, Login, String?, Bool, Bool) -> Void)?
     var onPickEnd: ((Tab) -> Void)?
     var onPickTrouble: ((Tab, String) -> Void)?
     /// Right-click landed on an image. WebKit's own menu offers to copy or
@@ -1699,6 +1719,7 @@ final class Tab: ObservableObject, Identifiable, HandsKeysBack {
         // Here rather than in Web.configuration: a tab's configuration is
         // made with the tab, often long before its page, and a site or an
         // extension can hand over one of its own.
+        Web.systemAndWebFonts(configuration.preferences)
         FrameRate.apply(to: configuration.preferences)
         ClickIDs.apply(to: configuration.preferences, shy: shy)
         // Born at the size pages last had in a window, not at none: WebKit's
@@ -2118,6 +2139,10 @@ final class Tab: ObservableObject, Identifiable, HandsKeysBack {
             add(MeetPiP.page, .atDocumentStart, mainFrameOnly: true, in: .page)
             add(MeetPiP.bridge, .atDocumentStart, mainFrameOnly: true, in: Web.world)
         }
+        // Only a site let reach servers on this Mac (see LocalServers.swift).
+        if let local = LocalServers.script(for: url ?? pageAddress, shy: shy) {
+            add(local, .atDocumentStart, mainFrameOnly: true, in: .page)
+        }
         // Every frame, in the page's own world: a page an extension lists
         // reaches it as chrome.runtime (see ExtensionExternal.swift).
         if #available(macOS 15.4, *), let external = ExtensionExternal.script(for: extensionOwner) {
@@ -2516,11 +2541,15 @@ final class Tab: ObservableObject, Identifiable, HandsKeysBack {
     private struct SentSignIn {
         let login: Login
         let appleOrigin: String?
+        let updateOnly: Bool
+        /// A new password with no name in its form: Apple Passwords asks
+        /// for the name rather than taking the step before's.
+        var asksName = false
         let submittedAt = Date()
     }
     private var sent: SentSignIn?
 
-    func sentSignIn(user: String, password: String) {
+    func sentSignIn(user: String, password: String, updateOnly: Bool = false, newPassword: Bool = false) {
         // The host now, while the page is still the sign-in page: a moment
         // later it may be somewhere else entirely, and that is not where
         // the password belongs.
@@ -2531,11 +2560,17 @@ final class Tab: ObservableObject, Identifiable, HandsKeysBack {
         let origin = ApplePasswords.saveOrigin(for: pageAddress)
         // A name from a different origin can help with local, site-wide
         // matching, but can't choose which account to write in Apple Passwords.
-        let appleOrigin = !user.isEmpty || named?.origin == origin ? origin : nil
-        let name = user.isEmpty ? givenName() ?? "" : user
+        // A change with no username belongs to the current form only.
+        // A previous sign-in step cannot identify the account to replace.
+        // Search's own passwords keep the name the step before was sent
+        // with, as before: only Apple Passwords asks for it instead.
+        let requestName = newPassword && user.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let name = user.isEmpty && !updateOnly ? givenName() ?? "" : user
+        let appleOrigin = updateOnly || requestName || !user.isEmpty || (!name.isEmpty && named?.origin == origin)
+            ? origin : nil
         let login = Login(host: bare, user: name, password: password, used: nil,
                           clear: pageAddress?.scheme?.lowercased() == "http")
-        sent = SentSignIn(login: login, appleOrigin: appleOrigin)
+        sent = SentSignIn(login: login, appleOrigin: appleOrigin, updateOnly: updateOnly, asksName: requestName)
     }
 
     /// A form of this page's on its way out, as the browser is asked
@@ -2581,7 +2616,7 @@ final class Tab: ObservableObject, Identifiable, HandsKeysBack {
                 self.sent = nil
                 self.named = nil
                 let origin = (still as? Bool) == false ? sent.appleOrigin : nil
-                self.onCredentials?(self, sent.login, origin)
+                self.onCredentials?(self, sent.login, origin, sent.updateOnly, sent.asksName)
             }
         }
     }
@@ -2594,8 +2629,14 @@ final class Tab: ObservableObject, Identifiable, HandsKeysBack {
     /// With `onlyOn`, the page checks for itself, when the script runs, that
     /// it is still that origin, port and all: a document that changed after the
     /// last check on this side gets nothing.
-    func fill(user: String, password: String, onlyOn page: URL? = nil, in frame: WKFrameInfo? = nil, done: ((Bool) -> Void)? = nil) {
-        callForms("fill(user, password)", ["user": user, "password": password], in: frame, onlyOn: page, done: done)
+    func fill(user: String, password: String, apple: Bool = false, onlyOn page: URL? = nil,
+              in frame: WKFrameInfo? = nil, done: ((Bool) -> Void)? = nil) {
+        callForms("fill(user, password, apple)", ["user": user, "password": password, "apple": apple],
+                  in: frame, onlyOn: page, done: done)
+    }
+
+    func fillGeneratedPassword(_ password: String, field: String, onlyOn page: URL, done: @escaping (Bool) -> Void) {
+        callForms("generate(field, password)", ["field": field, "password": password], onlyOn: page, done: done)
     }
 
     /// A verification code, into the box it was offered under, on that page
@@ -5143,6 +5184,15 @@ final class PageView: WKWebView, NSTextContent {
     /// GitHub list came back 181 points to the side and 961 short of where it
     /// was left). So the glide goes to no page at all.
     private var went = false
+    // Until commit, WebKit's current item is still the page on screen.
+    // goBack() would skip it, and on the first page there is no back item.
+    var startsNewPage = false
+    var pendingPage: WKNavigation?
+    private var canStopForBack: Bool {
+        pendingPage != nil && isLoading && backForwardList.currentItem != nil
+    }
+    private var canSwipeBack: Bool { canGoBack || leave != nil || canStopForBack }
+
     private var pulls = 0
     /// Armed and held there: in a moment the disc becomes the list of pages
     /// that way, and moving the fingers up or down picks one (as in Dia).
@@ -5366,7 +5416,7 @@ final class PageView: WKWebView, NSTextContent {
         // a gesture that starts up or down still never arms it (armSwipe).
         var preArmed = false
         if event.momentumPhase == [], Swipe.followsTheMac,
-           canGoBack || canGoForward || leave != nil,
+           canSwipeBack || canGoForward,
            abs(event.scrollingDeltaX) > abs(event.scrollingDeltaY),
            event.phase == .began || (event.phase == .changed && !spent && axis == nil && !listening) {
             armSwipe(keep: 2)
@@ -5452,7 +5502,7 @@ final class PageView: WKWebView, NSTextContent {
             // heard taking it (#1219); never for one that starts up or
             // down, the scrolling it would cost (armSwipe).
             if !listening, abs(event.scrollingDeltaX) > abs(event.scrollingDeltaY),
-               canGoBack || canGoForward || leave != nil {
+               canSwipeBack || canGoForward {
                 listening = true
                 armSwipe(keep: 2)
             }
@@ -5472,7 +5522,7 @@ final class PageView: WKWebView, NSTextContent {
             // Nowhere to go that way, or the page was scrolling sideways
             // a moment ago: nothing to show, and nothing more to read
             // from this gesture.
-            if refused || (back ? !canGoBack && leave == nil : !canGoForward) {
+            if refused || (back ? !canSwipeBack : !canGoForward) {
                 spent = true
                 return
             }
@@ -5524,7 +5574,7 @@ final class PageView: WKWebView, NSTextContent {
     }
 
     /// Back from the first page, where that means leaving.
-    private var leaves: Bool { back && !canGoBack && leave != nil }
+    private var leaves: Bool { back && !canGoBack && leave != nil && !canStopForBack }
 
     /// Not from inside the event: leaving closes the window this view is in,
     /// and the page with it.
@@ -5645,6 +5695,8 @@ final class PageView: WKWebView, NSTextContent {
         // The glide is not the page's either way (see `went`).
         went = true
         let gesture = pulls
+        let pending = pendingPage
+        let current = pending == nil ? nil : backForwardList.currentItem
         // The page has the last word. WebKit scrolls a sideways box before
         // the page hears of the wheel event, and a page busy with each one —
         // a large Google Sheet — answers long after the fingers have lifted:
@@ -5657,7 +5709,11 @@ final class PageView: WKWebView, NSTextContent {
         let checkPoint = answered ? nil : (swipePoint ?? fallback)
         heard(check: checkPoint, deltaX: back ? -1 : 1, refuseOnTimeout: free == nil) { [weak self] taken in
             guard let self, pulls == gesture else { return }
-            guard !refused, !taken else {
+            // The load can finish while the page answers. Once committed,
+            // use ordinary Back. Never stop a replacement or step past a
+            // page whose pending load was cancelled elsewhere.
+            let committed = pending != nil && pendingPage == nil && backForwardList.currentItem !== current
+            guard !refused, !taken, pendingPage === pending || committed else {
                 // Its own after all: the rest of the glide is the page's.
                 went = false
                 settle(nil)
@@ -5693,6 +5749,8 @@ final class PageView: WKWebView, NSTextContent {
         } else if stops != nil, items.indices.contains(picked) {
             let item = items[picked]
             afterTheBounce { [weak self] in self?.go(to: item) }
+        } else if back && canStopForBack {
+            if !inNewTab { stopLoading() }
         } else if leaves {
             if !inNewTab { leaveSoon() }
         } else if back {
@@ -5751,7 +5809,12 @@ final class PageView: WKWebView, NSTextContent {
             once.done = true
             then(taken)
         }
+        // A commit destroys the outgoing document's timers. While a new
+        // page is pending, ask the visible page now and give its wheel
+        // replies the same 80 ms here, where the wait survives the commit.
+        let waitInApp = pendingPage != nil
         let args: [String: Any] = [
+            "waitInApp": waitInApp,
             "check": point != nil,
             "x": Double(point?.x ?? 0),
             "y": Double(point?.y ?? 0),
@@ -5759,7 +5822,13 @@ final class PageView: WKWebView, NSTextContent {
         ]
         callAsyncJavaScript(Swipe.heard, arguments: args, in: nil, in: Web.world) { result in
             let taken = (try? result.get()) as? Bool ?? false
-            MainActor.assumeIsolated { finish(taken) }
+            MainActor.assumeIsolated {
+                if waitInApp {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) { finish(taken) }
+                } else {
+                    finish(taken)
+                }
+            }
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + 1) { finish(refuseOnTimeout) }
     }
